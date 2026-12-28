@@ -4,6 +4,7 @@ import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponse;
+import com.google.genai.types.HttpOptions;
 import com.google.genai.types.Part;
 import com.google.genai.types.ThinkingConfig;
 import com.payflow.ledger.event.TransactionEvent;
@@ -11,6 +12,7 @@ import jakarta.annotation.PreDestroy;
 import java.math.BigDecimal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -35,12 +37,21 @@ public class TransactionCategorizer {
     private final Client client;   // null when no API key is configured
     private final String model;
 
+    public TransactionCategorizer(String apiKey, String model) {
+        this(apiKey, model, 10000);
+    }
+
+    @Autowired
     public TransactionCategorizer(@Value("${llm.api-key}") String apiKey,
-                                  @Value("${llm.model}") String model) {
+                                  @Value("${llm.model}") String model,
+                                  @Value("${llm.timeout-ms:10000}") int timeoutMs) {
         this.model = model;
         this.client = (apiKey == null || apiKey.isBlank())
                 ? null
-                : Client.builder().apiKey(apiKey).build();
+                : Client.builder()
+                        .apiKey(apiKey)
+                        .httpOptions(HttpOptions.builder().timeout(timeoutMs).build())
+                        .build();
     }
 
     public String categorize(TransactionEvent event) {

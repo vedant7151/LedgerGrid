@@ -18,8 +18,12 @@ import {
   X,
   LogIn,
   LogOut,
-  KeyRound
+  KeyRound,
+  AlertTriangle,
+  FileText
 } from 'lucide-react'
+import { apiUrl, showDevTools } from './lib/api'
+import { isSupabaseAuthEnabled, supabase } from './lib/supabase'
 
 // Interface definitions matching Spring Boot records
 interface Account {
@@ -43,12 +47,37 @@ interface LedgerEntry {
   chainIndex: number
   previousHash: string
   entryHash: string
+  isAnomalous: boolean
+  anomalyReason?: string | null
 }
 
 interface VerificationResult {
   valid: boolean
-  error?: string
-  offendingIndex?: number
+  entriesChecked: number
+  message: string
+  firstInvalidEntryId: string | null
+  firstInvalidChainIndex: number | null
+}
+
+interface FlaggedEntryView {
+  id: string
+  transactionId: string
+  account: string
+  reason: string | null
+  amount: number
+  currency: string
+  recordedAt: string
+}
+
+interface LedgerReport {
+  period: string
+  since: string
+  generatedAt: string
+  totalTransactions: number
+  flaggedCount: number
+  flaggedEntries: FlaggedEntryView[]
+  categoryBreakdown: Record<string, number>
+  narrative?: string
 }
 
 interface SimulatedRequestLog {
@@ -106,18 +135,61 @@ export default function App() {
   const [simulatingError, setSimulatingError] = useState(false)
   const succeededTxnIdsRef = useRef<Set<string>>(new Set())
 
-  // --- Auth State (Phase 1 JWT Auth - stored in sessionStorage, never localStorage) ---
+  // --- Auth State (Supabase Auth in prod; /auth/login demo fallback locally) ---
   const [authToken, setAuthToken] = useState<string | null>(() => sessionStorage.getItem('payflow_jwt_token'))
   const [authUser, setAuthUser] = useState<string | null>(() => sessionStorage.getItem('payflow_jwt_user'))
   const [authRole, setAuthRole] = useState<string | null>(() => sessionStorage.getItem('payflow_jwt_role'))
-  const [loginUsername, setLoginUsername] = useState('admin')
-  const [loginPassword, setLoginPassword] = useState('admin123')
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin')
+  const [loginUsername, setLoginUsername] = useState(isSupabaseAuthEnabled ? '' : 'admin')
+  const [loginPassword, setLoginPassword] = useState(isSupabaseAuthEnabled ? '' : 'admin123')
   const [loginLoading, setLoginLoading] = useState(false)
   const [loginModalOpen, setLoginModalOpen] = useState(false)
 
-  // Auto-fetch on mount if token is present
+  // Anomaly Report State
+  const [report, setReport] = useState<LedgerReport | null>(null)
+  const [reportOpen, setReportOpen] = useState(false)
+  const [reportSince, setReportSince] = useState('24h')
+  const [loadingReport, setLoadingReport] = useState(false)
+
+  const applySupabaseSession = (session: { access_token: string; user: { email?: string; id: string; app_metadata?: Record<string, unknown> } } | null) => {
+    if (!session) {
+      sessionStorage.removeItem('payflow_jwt_token')
+      sessionStorage.removeItem('payflow_jwt_user')
+      sessionStorage.removeItem('payflow_jwt_role')
+      setAuthToken(null)
+      setAuthUser(null)
+      setAuthRole(null)
+      setAccounts([])
+      setLedger([])
+      setVerification(null)
+      return null
+    }
+    const roleRaw = session.user.app_metadata?.role
+    const role = typeof roleRaw === 'string' && roleRaw.trim() ? roleRaw.trim().toUpperCase() : 'USER'
+    const userLabel = session.user.email || session.user.id
+    sessionStorage.setItem('payflow_jwt_token', session.access_token)
+    sessionStorage.setItem('payflow_jwt_user', userLabel)
+    sessionStorage.setItem('payflow_jwt_role', role)
+    setAuthToken(session.access_token)
+    setAuthUser(userLabel)
+    setAuthRole(role)
+    return { token: session.access_token, userLabel, role }
+  }
+
+  // Restore session on mount (and subscribe to Supabase token refreshes)
   useEffect(() => {
-    localStorage.removeItem('payflow_account_ids')
+    if (supabase) {
+      supabase.auth.getSession().then(({ data }) => {
+        const applied = applySupabaseSession(data.session)
+        if (applied) {
+          loadData(applied.token)
+        }
+      })
+      const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+        applySupabaseSession(session)
+      })
+      return () => subscription.unsubscribe()
+    }
     const token = sessionStorage.getItem('payflow_jwt_token')
     if (token) {
       loadData(token)
@@ -133,7 +205,7 @@ export default function App() {
     }
     const res = await fetch(input, { ...init, headers })
     if (res.status === 401) {
-      handleLogout()
+      await handleLogout()
       addToast('error', 'Authentication Required', 'Unauthenticated or session expired (401). Please log in.')
     }
     return res
@@ -141,11 +213,35 @@ export default function App() {
 
   const handleLogin = async (e?: React.FormEvent, customUser?: string, customPass?: string) => {
     if (e) e.preventDefault()
-    const userToUse = customUser || loginUsername
-    const passToUse = customPass || loginPassword
+    const userToUse = (customUser ?? loginUsername).trim()
+    const passToUse = customPass ?? loginPassword
     setLoginLoading(true)
     try {
-      const res = await fetch('/auth/login', {
+      if (supabase) {
+        if (authMode === 'signup') {
+          const { data, error } = await supabase.auth.signUp({ email: userToUse, password: passToUse })
+          if (error) throw error
+          if (data.session) {
+            const applied = applySupabaseSession(data.session)
+            setLoginModalOpen(false)
+            addToast('success', 'Account Created', `Signed in as ${applied?.userLabel} (${applied?.role})`)
+            if (applied) await loadData(applied.token)
+          } else {
+            addToast('info', 'Check Your Email', 'Account created. Confirm your email address, then sign in.')
+            setAuthMode('signin')
+          }
+          return
+        }
+        const { data, error } = await supabase.auth.signInWithPassword({ email: userToUse, password: passToUse })
+        if (error) throw error
+        const applied = applySupabaseSession(data.session)
+        setLoginModalOpen(false)
+        addToast('success', 'Authenticated', `Signed in as ${applied?.userLabel} (${applied?.role})`)
+        if (applied) await loadData(applied.token)
+        return
+      }
+
+      const res = await fetch(apiUrl.transactions('/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: userToUse, password: passToUse })
@@ -171,16 +267,11 @@ export default function App() {
     }
   }
 
-  const handleLogout = () => {
-    sessionStorage.removeItem('payflow_jwt_token')
-    sessionStorage.removeItem('payflow_jwt_user')
-    sessionStorage.removeItem('payflow_jwt_role')
-    setAuthToken(null)
-    setAuthUser(null)
-    setAuthRole(null)
-    setAccounts([])
-    setLedger([])
-    setVerification(null)
+  const handleLogout = async () => {
+    if (supabase) {
+      await supabase.auth.signOut().catch(() => {})
+    }
+    applySupabaseSession(null)
   }
 
 
@@ -203,43 +294,20 @@ export default function App() {
     const token = overrideToken || authToken || sessionStorage.getItem('payflow_jwt_token')
     if (!token) return
     setLoadingLedger(true)
+    setLoadingAccounts(true)
     try {
-      // 1. Fetch all ledger entries
-      const ledgerRes = await authFetch('/ledger', {}, token)
+      const [ledgerRes, accountsRes] = await Promise.all([
+        authFetch(apiUrl.ledger('/ledger'), {}, token),
+        authFetch(apiUrl.accounts('/accounts'), {}, token)
+      ])
       if (!ledgerRes.ok) throw new Error('Failed to fetch ledger logs')
+      if (!accountsRes.ok) throw new Error('Failed to fetch accounts')
+
       const ledgerData: LedgerEntry[] = await ledgerRes.json()
-      // Sort ledger entries by chainIndex or recordedAt descending
       const sortedLedger = ledgerData.sort((a, b) => b.chainIndex - a.chainIndex)
       setLedger(sortedLedger)
 
-      // 2. Discover all unique account IDs from ledger and localStorage registry
-      const localAccountIds: string[] = JSON.parse(localStorage.getItem('payflow_account_ids') || '[]')
-      const ledgerAccountIds = new Set<string>()
-      sortedLedger.forEach(entry => {
-        if (entry.fromAccount) ledgerAccountIds.add(entry.fromAccount)
-        if (entry.toAccount) ledgerAccountIds.add(entry.toAccount)
-      })
-      
-      const allUniqueIds = Array.from(new Set([...localAccountIds, ...Array.from(ledgerAccountIds)]))
-
-      // 3. Fetch latest details for all unique accounts in parallel
-      setLoadingAccounts(true)
-      const fetchedAccounts: Account[] = []
-      
-      await Promise.all(
-        allUniqueIds.map(async (id) => {
-          try {
-            const accRes = await authFetch(`/accounts/${id}`, {}, token)
-            if (accRes.ok) {
-              const acc: Account = await accRes.json()
-              fetchedAccounts.push(acc)
-            }
-          } catch (e) {
-            console.error(`Could not fetch account ${id}`, e)
-          }
-        })
-      )
-      
+      const fetchedAccounts: Account[] = await accountsRes.json()
       setAccounts(fetchedAccounts.sort((a, b) => a.ownerName.localeCompare(b.ownerName)))
     } catch (err: any) {
       addToast('error', 'Sync Failed', err.message || 'An unexpected error occurred while loading data.')
@@ -256,7 +324,7 @@ export default function App() {
     
     setActionLoading('create_account')
     try {
-      const res = await authFetch('/accounts', {
+      const res = await authFetch(apiUrl.accounts('/accounts'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -272,10 +340,6 @@ export default function App() {
       }
 
       const createdAcc: Account = await res.json()
-      
-      // Update local storage registry
-      const localAccountIds: string[] = JSON.parse(localStorage.getItem('payflow_account_ids') || '[]')
-      localStorage.setItem('payflow_account_ids', JSON.stringify([...localAccountIds, createdAcc.id]))
 
       setAccounts(prev => [...prev, createdAcc].sort((a, b) => a.ownerName.localeCompare(b.ownerName)))
       addToast('success', 'Account Opened', `Successfully created account for ${createdAcc.ownerName}!`)
@@ -357,9 +421,9 @@ export default function App() {
   const handleSimulateError = async () => {
     setSimulatingError(true)
     try {
-      const res = await authFetch('/dev/simulate-error', { method: 'POST' })
+      const res = await authFetch(apiUrl.transactions('/dev/simulate-error'), { method: 'POST' })
       if (res.ok) {
-        addToast('info', 'Error Armed', 'Next transaction call will return 503 once. Click "Execute IMPS Transfer" then retry with the same key to see safe idempotency in action.')
+        addToast('info', 'Error Armed', 'Next transaction call will return 503 once. Click "Execute Transfer" then retry with the same key to see safe idempotency in action.')
       } else {
         addToast('error', 'Dev Error', 'Could not arm the backend error simulation.')
       }
@@ -381,7 +445,7 @@ export default function App() {
     desc: string
   ) => {
     try {
-      const res = await authFetch('/transactions', {
+      const res = await authFetch(apiUrl.transactions('/transactions'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -391,8 +455,8 @@ export default function App() {
           fromAccount: from,
           toAccount: to,
           amount,
-          description: desc || 'IMPS Transfer',
-          merchant: merchant || 'HDFC NetBanking'
+          description: desc || 'Transfer',
+          merchant: merchant || 'LedgerGrid'
         })
       })
 
@@ -416,7 +480,7 @@ export default function App() {
         addToast('info', 'Idempotency Protected', 'Same UUID key returned existing transaction. No double-debit occurred.')
       } else {
         succeededTxnIdsRef.current.add(txnRes.id)
-        addToast('success', 'IMPS Completed', `Transfer of ₹${amount.toFixed(2)} completed successfully.`)
+        addToast('success', 'Transfer Completed', `Transfer of ${amount.toFixed(2)} completed successfully.`)
         await loadData()
       }
 
@@ -457,19 +521,23 @@ export default function App() {
     return acc ? acc.ownerName : `Account (...${id.substring(id.length - 6)})`
   }
 
-  // Ledger Verification Handler
+  // Ledger Verification Handler (/ledger/verify is intentionally public)
   const handleVerifyLedger = async () => {
     setVerifyingLedger(true)
     setVerification(null)
     try {
-      const res = await authFetch('/ledger/verify')
+      const res = await fetch(apiUrl.ledger('/ledger/verify'))
       if (!res.ok) throw new Error('Ledger verification endpoint returned an error')
       const result: VerificationResult = await res.json()
       setVerification(result)
       if (result.valid) {
-        addToast('success', 'Audit Complete', 'All ledger cascading SHA-256 block hashes are authentic.')
+        addToast('success', 'Audit Complete', result.message || `All ${result.entriesChecked} ledger entries verified.`)
       } else {
-        addToast('error', 'Audit Warning', `Tampered block discovered at index ${result.offendingIndex}.`)
+        addToast(
+          'error',
+          'Audit Warning',
+          `Tampering detected at chain index ${result.firstInvalidChainIndex ?? 'unknown'}.`
+        )
       }
     } catch (err: any) {
       addToast('error', 'Audit Failed', err.message || 'Failed to verify ledger integrity.')
@@ -478,24 +546,41 @@ export default function App() {
     }
   }
 
+  // On-demand Anomaly Report Handler (JWT-protected)
+  const handleLoadReport = async (since = reportSince) => {
+    setReportSince(since)
+    setReportOpen(true)
+    setLoadingReport(true)
+    try {
+      const res = await authFetch(apiUrl.ledger(`/ledger/report?since=${encodeURIComponent(since)}`))
+      if (!res.ok) throw new Error('Failed to load anomaly report')
+      const data: LedgerReport = await res.json()
+      setReport(data)
+    } catch (err: any) {
+      addToast('error', 'Report Failed', err.message || 'Unable to generate anomaly report.')
+    } finally {
+      setLoadingReport(false)
+    }
+  }
+
   return (
     <div className="h-screen w-screen bg-slate-50 text-slate-800 flex flex-col font-sans overflow-hidden select-none">
-      {/* HDFC Corporate Header (fixed height) */}
+      {/* LedgerGrid Header (fixed height) */}
       <header className="bg-[#004C8F] text-white shadow-sm flex-shrink-0 z-40 relative">
-        {/* Red Top Highlight Accent Line */}
+        {/* Top Accent Line */}
         <div className="h-1 bg-[#E31E24] w-full"></div>
         
         <div className="max-w-7xl mx-auto px-6 py-3.5 flex flex-row justify-between items-center gap-4">
           <div className="flex items-center gap-3">
-            <div className="bg-white px-2 py-1 rounded border border-blue-900/10 shrink-0">
-              <span className="text-[#004C8F] font-black text-base tracking-tight">Payflow x HDFC BANK</span>
+            <div className="bg-white px-2.5 py-1 rounded border border-blue-900/10 shrink-0">
+              <span className="text-[#004C8F] font-black text-base tracking-tight">LedgerGrid</span>
             </div>
             <div className="h-6 w-[1px] bg-blue-300/30"></div>
             <div>
               <h1 className="text-sm font-bold tracking-tight text-white flex items-center gap-1.5 leading-none">
-                PayFlow Core Engine <span className="text-white font-semibold text-[8px] bg-[#E31E24] px-1.5 py-0.5 rounded">NETBANKING DEV</span>
+                LedgerGrid Core Console {showDevTools && <span className="text-white font-semibold text-[8px] bg-[#E31E24] px-1.5 py-0.5 rounded">DEV</span>}
               </h1>
-              <p className="text-[10px] text-blue-100/70 mt-0.5 leading-none">Ledger Sandbox Panel</p>
+              <p className="text-[10px] text-blue-100/70 mt-0.5 leading-none">Event-Driven Hash-Chained Ledger</p>
             </div>
           </div>
 
@@ -553,8 +638,10 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <KeyRound className="h-5 w-5 text-amber-300" />
                 <div>
-                  <h3 className="font-bold text-sm tracking-tight">PayFlow Core Authentication</h3>
-                  <p className="text-[10px] text-blue-100/70">Shared-Secret JWT Bearer Authentication</p>
+                  <h3 className="font-bold text-sm tracking-tight">LedgerGrid Authentication</h3>
+                  <p className="text-[10px] text-blue-100/70">
+                    {isSupabaseAuthEnabled ? 'Supabase Auth (ES256 JWKS)' : 'Demo JWT Bearer Authentication'}
+                  </p>
                 </div>
               </div>
               {authToken && (
@@ -570,56 +657,83 @@ export default function App() {
 
             <div className="p-5">
               <p className="text-[11px] text-slate-500 mb-4 leading-normal">
-                All three microservices enforce stateless JWT validation. Log in to obtain a signed token and attach it to downstream requests.
+                All three microservices enforce stateless JWT validation. {isSupabaseAuthEnabled
+                  ? 'Sign in or create an account via Supabase Auth to access the console.'
+                  : 'Log in to obtain a signed demo token and attach it to downstream requests.'}
               </p>
 
-              {/* Demo Quick Logins */}
-              <div className="mb-4">
-                <label className="block text-[9.5px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">Quick Demo Users</label>
-                <div className="grid grid-cols-2 gap-2">
+              {/* Mode toggle for Supabase Auth vs Demo Quick Logins locally */}
+              {isSupabaseAuthEnabled ? (
+                <div className="mb-4 grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-lg">
                   <button
                     type="button"
-                    onClick={() => {
-                      setLoginUsername('admin')
-                      setLoginPassword('admin123')
-                      handleLogin(undefined, 'admin', 'admin123')
-                    }}
-                    className="p-2 border border-slate-200 hover:border-[#004C8F] bg-slate-50 hover:bg-blue-50/50 rounded-xl text-left transition-colors cursor-pointer group"
+                    onClick={() => setAuthMode('signin')}
+                    className={`py-1.5 rounded-md text-[11px] font-bold cursor-pointer transition-colors ${
+                      authMode === 'signin' ? 'bg-white text-[#004C8F] shadow-xs' : 'text-slate-500 hover:text-slate-700'
+                    }`}
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-slate-800 group-hover:text-[#004C8F]">admin</span>
-                      <span className="text-[8.5px] font-bold bg-purple-100 text-purple-700 px-1 py-0.5 rounded uppercase">ADMIN</span>
-                    </div>
-                    <span className="text-[9.5px] text-slate-400 font-mono">admin123</span>
+                    Sign In
                   </button>
-
                   <button
                     type="button"
-                    onClick={() => {
-                      setLoginUsername('user')
-                      setLoginPassword('user123')
-                      handleLogin(undefined, 'user', 'user123')
-                    }}
-                    className="p-2 border border-slate-200 hover:border-[#004C8F] bg-slate-50 hover:bg-blue-50/50 rounded-xl text-left transition-colors cursor-pointer group"
+                    onClick={() => setAuthMode('signup')}
+                    className={`py-1.5 rounded-md text-[11px] font-bold cursor-pointer transition-colors ${
+                      authMode === 'signup' ? 'bg-white text-[#004C8F] shadow-xs' : 'text-slate-500 hover:text-slate-700'
+                    }`}
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-slate-800 group-hover:text-[#004C8F]">user</span>
-                      <span className="text-[8.5px] font-bold bg-blue-100 text-[#004C8F] px-1 py-0.5 rounded uppercase">USER</span>
-                    </div>
-                    <span className="text-[9.5px] text-slate-400 font-mono">user123</span>
+                    Sign Up
                   </button>
                 </div>
-              </div>
+              ) : (
+                <div className="mb-4">
+                  <label className="block text-[9.5px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">Quick Demo Users</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginUsername('admin')
+                        setLoginPassword('admin123')
+                        handleLogin(undefined, 'admin', 'admin123')
+                      }}
+                      className="p-2 border border-slate-200 hover:border-[#004C8F] bg-slate-50 hover:bg-blue-50/50 rounded-xl text-left transition-colors cursor-pointer group"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-slate-800 group-hover:text-[#004C8F]">admin</span>
+                        <span className="text-[8.5px] font-bold bg-purple-100 text-purple-700 px-1 py-0.5 rounded uppercase">ADMIN</span>
+                      </div>
+                      <span className="text-[9.5px] text-slate-400 font-mono">admin123</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginUsername('user')
+                        setLoginPassword('user123')
+                        handleLogin(undefined, 'user', 'user123')
+                      }}
+                      className="p-2 border border-slate-200 hover:border-[#004C8F] bg-slate-50 hover:bg-blue-50/50 rounded-xl text-left transition-colors cursor-pointer group"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-slate-800 group-hover:text-[#004C8F]">user</span>
+                        <span className="text-[8.5px] font-bold bg-blue-100 text-[#004C8F] px-1 py-0.5 rounded uppercase">USER</span>
+                      </div>
+                      <span className="text-[9.5px] text-slate-400 font-mono">user123</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <form onSubmit={(e) => handleLogin(e)} className="space-y-3.5 border-t border-slate-100 pt-3.5">
                 <div>
-                  <label className="block text-[9.5px] font-bold text-slate-400 uppercase tracking-wider mb-1">Username</label>
+                  <label className="block text-[9.5px] font-bold text-slate-400 uppercase tracking-wider mb-1">
+                    {isSupabaseAuthEnabled ? 'Email' : 'Username'}
+                  </label>
                   <input
-                    type="text"
+                    type={isSupabaseAuthEnabled ? 'email' : 'text'}
                     required
                     value={loginUsername}
                     onChange={(e) => setLoginUsername(e.target.value)}
-                    placeholder="Enter username"
+                    placeholder={isSupabaseAuthEnabled ? 'you@example.com' : 'Enter username'}
                     className="w-full bg-slate-50 border border-slate-200 rounded-lg py-1.5 px-2.5 text-xs text-slate-800 focus:outline-none focus:border-[#004C8F] focus:bg-white transition-all font-sans"
                   />
                 </div>
@@ -629,9 +743,10 @@ export default function App() {
                   <input
                     type="password"
                     required
+                    minLength={isSupabaseAuthEnabled ? 6 : undefined}
                     value={loginPassword}
                     onChange={(e) => setLoginPassword(e.target.value)}
-                    placeholder="Enter password"
+                    placeholder={isSupabaseAuthEnabled ? 'Minimum 6 characters' : 'Enter password'}
                     className="w-full bg-slate-50 border border-slate-200 rounded-lg py-1.5 px-2.5 text-xs text-slate-800 focus:outline-none focus:border-[#004C8F] focus:bg-white transition-all font-sans"
                   />
                 </div>
@@ -646,7 +761,9 @@ export default function App() {
                   ) : (
                     <>
                       <LogIn className="h-3.5 w-3.5" />
-                      Sign In & Generate JWT
+                      {isSupabaseAuthEnabled
+                        ? (authMode === 'signup' ? 'Create Account' : 'Sign In')
+                        : 'Sign In & Generate JWT'}
                     </>
                   )}
                 </button>
@@ -849,7 +966,7 @@ export default function App() {
               <div className="flex-1 flex flex-col items-center justify-center text-center p-4 border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
                 <Wallet className="h-8 w-8 text-slate-300 mb-1.5" />
                 <p className="text-xs text-slate-505 font-bold">No active bank accounts.</p>
-                <p className="text-[9.5px] text-slate-400 max-w-[180px] mt-0.5 leading-normal">Open a new HDFC account to register vault nodes.</p>
+                <p className="text-[9.5px] text-slate-400 max-w-[180px] mt-0.5 leading-normal">Open a new account to get started.</p>
               </div>
             ) : (
               <div className="flex-1 overflow-y-auto space-y-2.5 pr-1.5">
@@ -907,7 +1024,7 @@ export default function App() {
           <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm flex flex-col h-full overflow-hidden">
             <h2 className="text-xs font-bold text-slate-800 flex items-center gap-1.5 mb-3 border-b border-slate-100 pb-2 flex-shrink-0">
               <TrendingUp className="h-4 w-4 text-[#004C8F]" />
-              Initiate IMPS / NEFT Transfer
+              Initiate Transfer
             </h2>
 
             <form onSubmit={handleTransfer} className="space-y-3.5 flex-1 flex flex-col min-h-0 overflow-hidden">
@@ -1010,11 +1127,11 @@ export default function App() {
                   type="submit"
                   className="w-full py-2 bg-[#004C8F] hover:bg-[#003c73] text-white text-[11px] font-bold rounded-lg cursor-pointer flex items-center justify-center gap-1.5 transition-all shadow-sm"
                 >
-                  Execute IMPS Transfer
+                  Execute Transfer
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
 
-                {/* DEV-only controls */}
+                {/* Retry & optional DEV-only fault-injection controls */}
                 <div className="flex gap-2">
                   <button
                     type="button"
@@ -1025,21 +1142,25 @@ export default function App() {
                     <RefreshCw className="h-3 w-3" />
                     Retry Last Transfer
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleSimulateError}
-                    disabled={simulatingError}
-                    className="flex-1 py-1.5 border border-amber-200 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed text-amber-700 text-[10px] font-bold rounded-lg cursor-pointer flex items-center justify-center gap-1 transition-colors"
-                  >
-                    {simulatingError
-                      ? <Loader2 className="h-3 w-3 animate-spin" />
-                      : <ShieldAlert className="h-3 w-3" />}
-                    Simulate Backend Error
-                  </button>
+                  {showDevTools && (
+                    <button
+                      type="button"
+                      onClick={handleSimulateError}
+                      disabled={simulatingError}
+                      className="flex-1 py-1.5 border border-amber-200 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed text-amber-700 text-[10px] font-bold rounded-lg cursor-pointer flex items-center justify-center gap-1 transition-colors"
+                    >
+                      {simulatingError
+                        ? <Loader2 className="h-3 w-3 animate-spin" />
+                        : <ShieldAlert className="h-3 w-3" />}
+                      Simulate Backend Error
+                    </button>
+                  )}
                 </div>
-                <p className="text-[8.5px] text-slate-400 text-center leading-tight">
-                  DEV · Simulate Error arms a one-shot 503 to demonstrate safe retry idempotency
-                </p>
+                {showDevTools && (
+                  <p className="text-[8.5px] text-slate-400 text-center leading-tight">
+                    DEV · Simulate Error arms a one-shot 503 to demonstrate safe retry idempotency
+                  </p>
+                )}
               </div>
             </form>
           </div>
@@ -1059,23 +1180,35 @@ export default function App() {
             </p>
 
             <div className="space-y-3">
-              <button
-                onClick={handleVerifyLedger}
-                disabled={verifyingLedger}
-                className="w-full py-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-[11px] font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer transition-all active:scale-95"
-              >
-                {verifyingLedger ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#004C8F]" />
-                    Re-hashing Blockchain Ledger...
-                  </>
-                ) : (
-                  <>
-                    <ShieldCheck className="h-3.5 w-3.5 text-[#004C8F]" />
-                    Verify Ledger Integrity
-                  </>
-                )}
-              </button>
+              <div className="flex gap-2">
+                <button
+                  onClick={handleVerifyLedger}
+                  disabled={verifyingLedger}
+                  className="flex-1 py-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-[11px] font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer transition-all active:scale-95"
+                >
+                  {verifyingLedger ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#004C8F]" />
+                      Verifying...
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="h-3.5 w-3.5 text-[#004C8F]" />
+                      Verify Ledger Integrity
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleLoadReport(reportSince)}
+                  disabled={!authToken}
+                  className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 disabled:opacity-40 border border-blue-200 text-[#004C8F] text-[11px] font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                  title="Open Anomaly & AI Report"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  Report
+                </button>
+              </div>
 
               {verification && (
                 <div className={`p-3 border rounded-xl animate-in fade-in zoom-in-95 duration-300 ${
@@ -1089,16 +1222,20 @@ export default function App() {
                     ) : (
                       <ShieldAlert className="h-4 w-4 text-[#E31E24] shrink-0 mt-0.5" />
                     )}
-                    <div>
+                    <div className="min-w-0">
                       <p className="text-[9.5px] font-bold uppercase tracking-wider">
                         {verification.valid ? 'Cryptographic Check Passed' : 'Ledger Altered'}
                       </p>
-                      <p className="text-[9px] text-slate-655 mt-0.5 leading-normal">
-                        {verification.valid 
-                          ? 'Cascading SHA-256 validation complete. All ledger entries are authentic.' 
-                          : `Tamper warning: Hash chain mismatch at entry index ${verification.offendingIndex}. ${verification.error}`
-                        }
+                      <p className="text-[9px] text-slate-700 mt-0.5 leading-normal break-words">
+                        {verification.valid
+                          ? (verification.message || `All ${verification.entriesChecked} entries verified against their hashes.`)
+                          : `Index ${verification.firstInvalidChainIndex ?? 'unknown'}: ${verification.message}`}
                       </p>
+                      {!verification.valid && verification.firstInvalidEntryId && (
+                        <p className="text-[8px] font-mono text-red-700 mt-1 break-all">
+                          Entry ID: {verification.firstInvalidEntryId}
+                        </p>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1165,13 +1302,24 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* AI Classification Footer */}
+                      {/* AI Classification & Anomaly Footer */}
                       <div className="flex items-center justify-between gap-1.5 mt-2 pt-2 border-t border-slate-200/60 flex-wrap">
-                        <div className="flex items-center gap-0.5">
-                          <Tag className="h-2.5 w-2.5 text-slate-400" />
-                          <span className="text-[8px] font-black text-[#004C8F] bg-blue-50 border border-blue-150 px-1 py-0.5 rounded uppercase tracking-wide">
-                            {entry.category || 'PENDING'}
-                          </span>
+                        <div className="flex items-center gap-1 flex-wrap">
+                          <div className="flex items-center gap-0.5">
+                            <Tag className="h-2.5 w-2.5 text-slate-400" />
+                            <span className="text-[8px] font-black text-[#004C8F] bg-blue-50 border border-blue-150 px-1 py-0.5 rounded uppercase tracking-wide">
+                              {entry.category || 'PENDING'}
+                            </span>
+                          </div>
+                          {entry.isAnomalous && (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-[8px] font-black text-amber-800 bg-amber-100 border border-amber-300 px-1 py-0.5 rounded uppercase tracking-wide"
+                              title={entry.anomalyReason || 'Flagged as anomalous'}
+                            >
+                              <AlertTriangle className="h-2.5 w-2.5" />
+                              {entry.anomalyReason || 'ANOMALY'}
+                            </span>
+                          )}
                         </div>
                         
                         <span className="text-[8px] text-slate-400 font-mono select-all truncate max-w-[80px]" title={entry.entryHash}>
@@ -1188,10 +1336,129 @@ export default function App() {
 
       </main>
 
+      {/* Anomaly & AI Report Modal */}
+      {reportOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 shadow-2xl rounded-2xl w-full max-w-xl max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="h-1 bg-[#004C8F] w-full"></div>
+            <div className="px-5 py-3.5 bg-[#004C8F] text-white flex justify-between items-center">
+              <div className="flex items-center gap-2">
+                <FileText className="h-4 w-4 text-blue-200" />
+                <div>
+                  <h3 className="font-bold text-sm leading-none">Anomaly & Risk Report</h3>
+                  <p className="text-[10px] text-blue-100/70 mt-0.5">Rule-based flags with optional Gemini narrative</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setReportOpen(false)}
+                className="text-blue-200 hover:text-white p-1 rounded-lg cursor-pointer"
+                title="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Timeframe</span>
+              <div className="flex gap-1.5">
+                {['1h', '24h', '7d'].map((p) => (
+                  <button
+                    key={p}
+                    onClick={() => handleLoadReport(p)}
+                    disabled={loadingReport}
+                    className={`px-2.5 py-1 rounded text-[10px] font-bold cursor-pointer border transition-colors ${
+                      reportSince === p
+                        ? 'bg-[#004C8F] text-white border-[#004C8F]'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              {loadingReport ? (
+                <div className="py-10 flex flex-col items-center justify-center gap-2 text-slate-500">
+                  <Loader2 className="h-6 w-6 animate-spin text-[#004C8F]" />
+                  <p className="text-xs">Generating report...</p>
+                </div>
+              ) : report ? (
+                <>
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                      <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">Period</p>
+                      <p className="text-lg font-black text-slate-800">{report.period}</p>
+                    </div>
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                      <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">Total Txns</p>
+                      <p className="text-lg font-black text-[#004C8F]">{report.totalTransactions}</p>
+                    </div>
+                    <div className={`border rounded-xl p-3 ${report.flaggedCount > 0 ? 'bg-amber-50 border-amber-200' : 'bg-emerald-50 border-emerald-200'}`}>
+                      <p className="text-[9px] font-bold uppercase tracking-wider text-slate-500">Flagged</p>
+                      <p className={`text-lg font-black ${report.flaggedCount > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>{report.flaggedCount}</p>
+                    </div>
+                  </div>
+
+                  <div className="bg-blue-50 border border-blue-100 rounded-xl p-3">
+                    <p className="text-[9.5px] font-bold uppercase tracking-wider text-[#004C8F] mb-1">Executive Narrative</p>
+                    <p className="text-xs text-slate-700 leading-relaxed">
+                      {report.narrative || 'No AI narrative returned (GEMINI_API_KEY not configured or unavailable — rule-based metrics below are still live).'}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-[9.5px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">Category Breakdown</p>
+                    {Object.keys(report.categoryBreakdown).length === 0 ? (
+                      <p className="text-xs text-slate-400">No entries in this period.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {Object.entries(report.categoryBreakdown).map(([cat, count]) => (
+                          <span key={cat} className="text-[10px] font-bold bg-slate-100 border border-slate-200 text-slate-700 px-2 py-0.5 rounded-full">
+                            {cat.toUpperCase()}: {count}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <p className="text-[9.5px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">Flagged Entries</p>
+                    {report.flaggedEntries.length === 0 ? (
+                      <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
+                        No anomalous transactions detected in this period.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {report.flaggedEntries.map((item) => (
+                          <div key={item.id} className="bg-amber-50/70 border border-amber-200 rounded-lg p-2.5 flex justify-between items-start gap-2">
+                            <div className="min-w-0">
+                              <p className="text-[11px] font-bold text-slate-800 truncate">{getAccountOwnerName(item.account)}</p>
+                              <p className="text-[9px] font-bold text-amber-800 mt-0.5">{item.reason || 'ANOMALY'}</p>
+                              <p className="text-[8.5px] font-mono text-slate-400 mt-0.5">Tx: ...{item.transactionId.slice(-8)}</p>
+                            </div>
+                            <span className="text-xs font-black text-amber-900 shrink-0">
+                              {item.amount.toFixed(2)} {item.currency}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <p className="text-xs text-slate-500 text-center py-6">No report data loaded yet.</p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Footer (fixed height) */}
       <footer className="border-t border-slate-200 bg-slate-100 py-2.5 text-center flex-shrink-0 z-10">
         <p className="text-[9.5px] text-slate-400 font-mono">
-          HDFC Bank Core Microservices Sandbox Console · Protected Mode
+          LedgerGrid Microservices Console · Protected Mode
         </p>
       </footer>
     </div>

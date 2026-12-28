@@ -64,18 +64,18 @@ public class LedgerEntry {
      * Position in the hash chain, starting at 0. Unique, so a concurrent insert
      * can't silently fork the chain — and a gap reveals a deleted entry.
      */
-    @Column(unique = true)
+    @Column(nullable = false, unique = true)
     private Long chainIndex;
 
     /** {@code entryHash} of the preceding entry (all zeros for the genesis entry). */
-    @Column(length = 64)
+    @Column(nullable = false, length = 64)
     private String previousHash;
 
     /**
      * SHA-256 over this entry's content plus {@link #previousHash}. Changing any
      * field changes this hash, which breaks every link after it.
      */
-    @Column(length = 64)
+    @Column(nullable = false, length = 64)
     private String entryHash;
 
     /**

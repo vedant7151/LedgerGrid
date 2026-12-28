@@ -11,12 +11,16 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 
 /**
  * The two-hop transfer: a synchronous debit/credit against Accounts over REST,
@@ -31,6 +35,8 @@ import org.springframework.web.client.RestClientException;
 public class TransactionService {
 
     private static final Logger log = LoggerFactory.getLogger(TransactionService.class);
+    /** Max retries on optimistic-lock 409 Conflict from accounts-service. */
+    static final int MAX_CONFLICT_RETRIES = 3;
 
     private final TransactionRepository repository;
     private final AccountsClient accountsClient;
@@ -63,13 +69,15 @@ public class TransactionService {
                     "DEV: Simulated backend failure (one-shot). Retry with the same Idempotency-Key.");
         }
 
+        String normalizedKey = normalizeKey(idempotencyKey);
+
         // Idempotency: a retried request with a known key returns the original result
         // rather than moving money a second time.
-        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
-            Optional<Transaction> existing = repository.findByIdempotencyKey(idempotencyKey);
+        if (normalizedKey != null) {
+            Optional<Transaction> existing = repository.findByIdempotencyKey(normalizedKey);
             if (existing.isPresent()) {
                 log.info("Idempotency-Key {} already seen; returning existing transaction {}",
-                        idempotencyKey, existing.get().getId());
+                        normalizedKey, existing.get().getId());
                 return existing.get();
             }
         }
@@ -78,13 +86,26 @@ public class TransactionService {
             throw new InvalidTransferException("fromAccount and toAccount must be different");
         }
 
-        Transaction txn = openPending(fromAccount, toAccount, amount, description, merchant, idempotencyKey);
+        validateCurrencyMatch(fromAccount, toAccount);
 
-        // Hop 1 (synchronous): debit the sender. If this fails there is nothing to
-        // undo and, crucially, no event is published.
+        OpenResult open = openPending(fromAccount, toAccount, amount, description, merchant, normalizedKey);
+        if (!open.created()) {
+            // Lost a concurrent race on the unique idempotency key: return the winner's
+            // row immediately without executing debit, credit, or completion a second time.
+            log.info("Concurrent Idempotency-Key {} already created transaction {}; returning existing row",
+                    normalizedKey, open.transaction().getId());
+            return open.transaction();
+        }
+        Transaction txn = open.transaction();
+        UUID txnId = txn.getId();
+
+        // Hop 1 (synchronous): debit the sender. Retries on 409 optimistic-lock conflict
+        // (safe because AccountsClient sends the deterministic <txnId>:debit key).
         AccountView debited;
         try {
-            debited = accountsClient.debit(fromAccount, amount);
+            debited = callWithConflictRetry(
+                    () -> accountsClient.debit(fromAccount, amount, txnId + ":debit"),
+                    "debit", txnId);
         } catch (RestClientException e) {
             return markFailed(txn, "debit failed: " + e.getMessage());
         }
@@ -92,7 +113,9 @@ public class TransactionService {
         // Hop 2 (synchronous): credit the receiver. If this fails after the debit
         // succeeded, compensate by refunding the sender so money is never lost.
         try {
-            accountsClient.credit(toAccount, amount);
+            callWithConflictRetry(
+                    () -> accountsClient.credit(toAccount, amount, txnId + ":credit"),
+                    "credit", txnId);
         } catch (RestClientException e) {
             compensate(txn, fromAccount, amount);
             return markFailed(txn, "credit failed: " + e.getMessage());
@@ -105,8 +128,8 @@ public class TransactionService {
         return txn;
     }
 
-    private Transaction openPending(UUID fromAccount, UUID toAccount, BigDecimal amount,
-                                    String description, String merchant, String idempotencyKey) {
+    private OpenResult openPending(UUID fromAccount, UUID toAccount, BigDecimal amount,
+                                   String description, String merchant, String idempotencyKey) {
         Transaction txn = new Transaction();
         txn.setFromAccount(fromAccount);
         txn.setToAccount(toAccount);
@@ -116,13 +139,26 @@ public class TransactionService {
         txn.setStatus(TransactionStatus.PENDING);
         txn.setIdempotencyKey(idempotencyKey);
         try {
-            return repository.save(txn);
+            return new OpenResult(repository.save(txn), true);
         } catch (DataIntegrityViolationException e) {
-            // Lost a race on the unique idempotency key; return the winner's row.
-            return repository.findByIdempotencyKey(idempotencyKey)
+            if (idempotencyKey == null) {
+                throw e;
+            }
+            // Lost a race on the unique idempotency key; signal caller NOT to move money.
+            Transaction winner = repository.findByIdempotencyKey(idempotencyKey)
                     .orElseThrow(() -> e);
+            return new OpenResult(winner, false);
         }
     }
+
+    private static String normalizeKey(String idempotencyKey) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            return null;
+        }
+        return idempotencyKey.strip();
+    }
+
+    private record OpenResult(Transaction transaction, boolean created) {}
 
     private Transaction markFailed(Transaction txn, String reason) {
         log.warn("Transaction {} failed: {}", txn.getId(), reason);
@@ -138,9 +174,64 @@ public class TransactionService {
      * still outstanding, so it goes onto the compensation queue for CompensationRetryJob
      * instead of only being logged.
      */
+    private void validateCurrencyMatch(UUID fromAccount, UUID toAccount) {
+        AccountView fromView;
+        AccountView toView;
+        try {
+            fromView = accountsClient.get(fromAccount);
+            toView = accountsClient.get(toAccount);
+        } catch (RestClientResponseException e) {
+            if (e.getStatusCode().is4xxClientError()) {
+                throw new InvalidTransferException("Unable to validate account currencies: " + e.getMessage());
+            }
+            throw new UpstreamUnavailableException("Accounts service unavailable: " + e.getMessage(), e);
+        } catch (RestClientException e) {
+            throw new UpstreamUnavailableException("Accounts service unavailable: " + e.getMessage(), e);
+        }
+        if (fromView != null && toView != null
+                && fromView.currency() != null && toView.currency() != null
+                && !fromView.currency().equalsIgnoreCase(toView.currency())) {
+            throw new InvalidTransferException(
+                    "Currency mismatch: cannot transfer from " + fromView.currency()
+                            + " account to " + toView.currency() + " account");
+        }
+    }
+
+    /**
+     * Retries optimistic-lock {@code 409 Conflict} responses from accounts-service with
+     * short exponential jittered backoff. Safe because debit/credit/refund calls carry
+     * deterministic idempotency keys. Non-409 failures propagate immediately.
+     */
+    private <T> T callWithConflictRetry(Supplier<T> call, String operation, UUID txnId) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return call.get();
+            } catch (RestClientResponseException e) {
+                boolean isConflict = e.getStatusCode().value() == HttpStatus.CONFLICT.value();
+                if (!isConflict || attempt > MAX_CONFLICT_RETRIES) {
+                    throw e;
+                }
+                log.warn("accounts-service returned 409 on {} for txn {} (retry {}/{}), backing off",
+                        operation, txnId, attempt, MAX_CONFLICT_RETRIES);
+                conflictBackoff(attempt);
+            }
+        }
+    }
+
+    private static void conflictBackoff(int attempt) {
+        try {
+            long ceilingMs = 20L << Math.min(attempt - 1, 3); // 20, 40, 80ms
+            Thread.sleep(ThreadLocalRandom.current().nextLong(5, ceilingMs + 1));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private void compensate(Transaction txn, UUID fromAccount, BigDecimal amount) {
         try {
-            accountsClient.credit(fromAccount, amount);
+            callWithConflictRetry(
+                    () -> accountsClient.credit(fromAccount, amount, txn.getId() + ":refund"),
+                    "refund", txn.getId());
         } catch (RestClientException e) {
             log.error("Compensating refund to {} failed, queueing for retry: {}", fromAccount, e.getMessage());
             try {

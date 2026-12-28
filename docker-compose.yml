@@ -1,21 +1,4 @@
 services:
-  postgres:
-    image: postgres:16
-    container_name: payflow-postgres
-    environment:
-      POSTGRES_USER: payflow
-      POSTGRES_PASSWORD: payflow
-    ports:
-      - "5432:5432"
-    volumes:
-      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U payflow"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
   kafka:
     image: apache/kafka:3.9.1
     container_name: payflow-kafka
@@ -75,7 +58,6 @@ services:
       - "--storage.tsdb.path=/prometheus"
       - "--web.enable-lifecycle"
     depends_on:
-      - postgres
       - kafka
       - redis
 
@@ -93,6 +75,3 @@ services:
       - ./grafana/dashboards:/var/lib/grafana/dashboards
     depends_on:
       - prometheus
-
-volumes:
-  pgdata:

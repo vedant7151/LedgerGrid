@@ -5,6 +5,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.payflow.ledger.config.CorsConfig;
 import com.payflow.ledger.config.SecurityConfig;
 import com.payflow.ledger.service.LedgerReportService;
 import com.payflow.ledger.service.LedgerService;
@@ -28,7 +29,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 @WebMvcTest(controllers = LedgerController.class)
-@Import({SecurityConfig.class, JwtAuthFilter.class, JwtUtil.class})
+@Import({SecurityConfig.class, CorsConfig.class, JwtAuthFilter.class, JwtUtil.class, SupabaseJwksValidator.class})
 @TestPropertySource(properties = {
         "jwt.secret=ledgergrid-demo-secret-change-me-in-production-must-be-32chars"
 })

@@ -29,7 +29,8 @@ public class LedgerReportService {
     }
 
     public LedgerReportResponse generateReport(String sinceParam) {
-        Duration duration = parseSinceDuration(sinceParam);
+        String effectivePeriod = normalizeSincePeriod(sinceParam);
+        Duration duration = parseSinceDuration(effectivePeriod);
         Instant now = Instant.now();
         Instant cutoff = now.minus(duration);
 
@@ -48,7 +49,7 @@ public class LedgerReportService {
                 ));
 
         String narrative = reportNarrator.generateNarrative(
-                sinceParam,
+                effectivePeriod,
                 totalTransactions,
                 flaggedEntries.size(),
                 flaggedEntries,
@@ -56,7 +57,7 @@ public class LedgerReportService {
         );
 
         return new LedgerReportResponse(
-                sinceParam,
+                effectivePeriod,
                 cutoff,
                 now,
                 totalTransactions,
@@ -67,31 +68,44 @@ public class LedgerReportService {
         );
     }
 
+    public static String normalizeSincePeriod(String since) {
+        if (since == null || since.isBlank()) {
+            return "24h";
+        }
+        String trimmed = since.strip().toLowerCase();
+        return tryParseDuration(trimmed) != null ? trimmed : "24h";
+    }
+
     public static Duration parseSinceDuration(String since) {
         if (since == null || since.isBlank()) {
             return Duration.ofHours(24);
         }
-        String trimmed = since.strip().toLowerCase();
+        Duration parsed = tryParseDuration(since.strip().toLowerCase());
+        return parsed != null ? parsed : Duration.ofHours(24);
+    }
+
+    private static Duration tryParseDuration(String trimmed) {
         try {
             if (trimmed.endsWith("h")) {
                 long hours = Long.parseLong(trimmed.substring(0, trimmed.length() - 1));
-                return Duration.ofHours(hours);
+                return hours > 0 ? Duration.ofHours(hours) : null;
             }
             if (trimmed.endsWith("d")) {
                 long days = Long.parseLong(trimmed.substring(0, trimmed.length() - 1));
-                return Duration.ofDays(days);
+                return days > 0 ? Duration.ofDays(days) : null;
             }
             if (trimmed.endsWith("m")) {
                 long minutes = Long.parseLong(trimmed.substring(0, trimmed.length() - 1));
-                return Duration.ofMinutes(minutes);
+                return minutes > 0 ? Duration.ofMinutes(minutes) : null;
             }
             if (trimmed.endsWith("s")) {
                 long seconds = Long.parseLong(trimmed.substring(0, trimmed.length() - 1));
-                return Duration.ofSeconds(seconds);
+                return seconds > 0 ? Duration.ofSeconds(seconds) : null;
             }
-            return Duration.parse(since);
+            Duration iso = Duration.parse(trimmed);
+            return iso.isPositive() ? iso : null;
         } catch (Exception e) {
-            return Duration.ofHours(24);
+            return null;
         }
     }
 }

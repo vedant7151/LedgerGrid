@@ -1,33 +1,58 @@
 server:
-  port: 8081
+  port: ${PORT:8081}
+  shutdown: graceful
 spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
   datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:5432/accounts_db}
-    username: ${DB_USER:payflow}
-    password: ${DB_PASSWORD:payflow}
+    # Configured via environment / .env (Supabase PostgreSQL, schema-per-service).
+    url: ${DB_URL}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
   flyway:
     enabled: true
-    # Lets an existing pre-Flyway dev database (schema already created by Hibernate) be adopted as V1
-    # instead of failing on 'relation already exists'. A fresh/empty database simply runs V1.
+    schemas: ${DB_SCHEMA:accounts}
+    default-schema: ${DB_SCHEMA:accounts}
+    create-schemas: true
+    # Adopts pre-Flyway schemas (or pre-created Supabase schemas) as V1 instead of failing on 'relation already exists'.
     baseline-on-migrate: true
   jpa:
+    open-in-view: false
     hibernate:
-      # Schema is owned by Flyway (db/migration); Hibernate only validates it (Phase 9).
+      # Schema is owned by Flyway (db/migration); Hibernate only validates it.
       ddl-auto: validate
-    show-sql: true
+    properties:
+      hibernate:
+        default_schema: ${DB_SCHEMA:accounts}
+    show-sql: false
   cache:
     type: redis
   data:
     redis:
-      host: ${REDIS_HOST:localhost}   # 'redis' in Docker
+      host: ${REDIS_HOST:localhost}   # 'redis' in Docker, Upstash host in prod
       port: ${REDIS_PORT:6379}
+      username: ${REDIS_USERNAME:}
+      password: ${REDIS_PASSWORD:}
+      ssl:
+        enabled: ${REDIS_SSL_ENABLED:false}
 jwt:
-  # Shared HMAC secret — must match the same env var across all three services.
-  # Set JWT_SECRET in production; default is a demo-only value, never commit a real secret.
-  secret: ${JWT_SECRET:ledgergrid-demo-secret-change-me-in-production-must-be-32chars}
+  # Shared HMAC secret for internal SERVICE tokens — required outside the dev profile.
+  secret: ${JWT_SECRET}
+supabase:
+  auth:
+    jwks-url: ${SUPABASE_JWKS_URL:}
+    issuer: ${SUPABASE_ISSUER:}
+cors:
+  allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
+security:
+  actuator-public: ${SECURITY_ACTUATOR_PUBLIC:false}
+  swagger-public: ${SECURITY_SWAGGER_PUBLIC:false}
 
 management:
   endpoints:
     web:
       exposure:
         include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: ${HEALTH_SHOW_DETAILS:when_authorized}

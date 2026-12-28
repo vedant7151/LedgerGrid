@@ -23,7 +23,6 @@ import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.images.builder.ImageFromDockerfile;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
-import org.testcontainers.utility.MountableFile;
 
 /**
  * Full-flow integration test: login -> create accounts -> POST transfer -> Kafka -> ledger entry.
@@ -55,11 +54,7 @@ class TransferToLedgerIntegrationTest {
         postgres = new PostgreSQLContainer<>(DockerImageName.parse("postgres:16"))
                 .withNetwork(network).withNetworkAliases("postgres")
                 .withUsername("payflow").withPassword("payflow")
-                .withDatabaseName("postgres")
-                // Creates accounts_db, transactions_db and ledger_db, same as docker-compose.
-                .withCopyFileToContainer(
-                        MountableFile.forHostPath(repoRoot().resolve("init-db.sql")),
-                        "/docker-entrypoint-initdb.d/init-db.sql");
+                .withDatabaseName("postgres");
 
         kafka = new KafkaContainer(DockerImageName.parse("apache/kafka:3.9.1"))
                 .withNetwork(network).withNetworkAliases("kafka");
@@ -73,19 +68,29 @@ class TransferToLedgerIntegrationTest {
         redis.start();
 
         // Testcontainers' KafkaContainer exposes its in-network BROKER listener as <alias>:9093.
+        // Services use schema-per-service isolation on the single postgres database (matching Supabase).
         accounts = app("accounts-service", 8081)
-                .withEnv("DB_URL", "jdbc:postgresql://postgres:5432/accounts_db")
+                .withEnv("DB_URL", "jdbc:postgresql://postgres:5432/postgres?currentSchema=accounts")
+                .withEnv("DB_USER", "payflow")
+                .withEnv("DB_PASSWORD", "payflow")
+                .withEnv("DB_SCHEMA", "accounts")
                 .withEnv("REDIS_HOST", "redis");
         accounts.start();
 
         transactions = app("transactions-service", 8082)
-                .withEnv("DB_URL", "jdbc:postgresql://postgres:5432/transactions_db")
+                .withEnv("DB_URL", "jdbc:postgresql://postgres:5432/postgres?currentSchema=transactions")
+                .withEnv("DB_USER", "payflow")
+                .withEnv("DB_PASSWORD", "payflow")
+                .withEnv("DB_SCHEMA", "transactions")
                 .withEnv("KAFKA_BROKERS", "kafka:9093")
                 .withEnv("ACCOUNTS_URL", "http://accounts-service:8081");
         transactions.start();
 
         ledger = app("ledger-service", 8083)
-                .withEnv("DB_URL", "jdbc:postgresql://postgres:5432/ledger_db")
+                .withEnv("DB_URL", "jdbc:postgresql://postgres:5432/postgres?currentSchema=ledger")
+                .withEnv("DB_USER", "payflow")
+                .withEnv("DB_PASSWORD", "payflow")
+                .withEnv("DB_SCHEMA", "ledger")
                 .withEnv("KAFKA_BROKERS", "kafka:9093")
                 .withEnv("REDIS_HOST", "redis")
                 .withEnv("GEMINI_API_KEY", "");

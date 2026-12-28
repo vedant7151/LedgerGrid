@@ -1,9 +1,11 @@
 package com.payflow.ledger.config;
 
 import com.payflow.ledger.security.JwtAuthFilter;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -13,38 +15,55 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 
 /**
  * Stateless JWT-based security for ledger-service.
- *
- * <p>Intentionally unauthenticated endpoints (documented in IMPLEMENTATION_PLAN.md §3.1):
- * <ul>
- *   <li>{@code /ledger/verify} — should remain demoable without login.</li>
- *   <li>{@code /actuator/**} — ops/health probes.</li>
- * </ul>
+ * Accepts Supabase Auth ES256 tokens in production and HS256 tokens in dev/tests.
  */
 @Configuration
 @EnableWebSecurity
 public class SecurityConfig {
 
     private final JwtAuthFilter jwtAuthFilter;
+    private final boolean actuatorPublic;
+    private final boolean swaggerPublic;
 
-    public SecurityConfig(JwtAuthFilter jwtAuthFilter) {
+    public SecurityConfig(
+            JwtAuthFilter jwtAuthFilter,
+            @Value("${security.actuator-public:false}") boolean actuatorPublic,
+            @Value("${security.swagger-public:false}") boolean swaggerPublic) {
         this.jwtAuthFilter = jwtAuthFilter;
+        this.actuatorPublic = actuatorPublic;
+        this.swaggerPublic = swaggerPublic;
     }
 
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         return http
+                .cors(Customizer.withDefaults())
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .exceptionHandling(ex -> ex
                         .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED))
+                        .accessDeniedHandler((req, res, denied) -> res.setStatus(HttpStatus.FORBIDDEN.value()))
                 )
-                .authorizeHttpRequests(auth -> auth
-                        // Intentionally unauthenticated — see IMPLEMENTATION_PLAN.md §3.1
-                        .requestMatchers("/ledger/verify").permitAll()
-                        .requestMatchers("/actuator/**").permitAll()
-                        // Everything else requires a valid JWT
-                        .anyRequest().authenticated()
-                )
+                .authorizeHttpRequests(auth -> {
+                    // Public cryptographic chain verification endpoint
+                    auth.requestMatchers("/ledger/verify").permitAll();
+                    // Internal HTTP outbox ingestion (transactions-service -> ledger-service)
+                    auth.requestMatchers("/internal/**").hasRole("SERVICE");
+                    // Always allow PaaS liveness/readiness probes
+                    auth.requestMatchers("/actuator/health", "/actuator/health/**").permitAll();
+                    if (actuatorPublic) {
+                        auth.requestMatchers("/actuator/**").permitAll();
+                    } else {
+                        auth.requestMatchers("/actuator/**").hasAnyRole("ADMIN", "SERVICE");
+                    }
+                    if (swaggerPublic) {
+                        auth.requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").permitAll();
+                    } else {
+                        auth.requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").hasRole("ADMIN");
+                    }
+                    // Everything else requires a valid JWT
+                    auth.anyRequest().authenticated();
+                })
                 .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
                 .build();
     }

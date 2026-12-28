@@ -2,25 +2,25 @@
 
 **An event-driven payments sandbox with a tamper-evident, hash-chained ledger.**
 
-LedgerGrid is a three-service Spring Boot system that moves money between accounts, records every completed transfer as an event on Kafka, and writes those events into an append-only ledger whose entries are linked by SHA-256 hashes. Editing, deleting or reordering any ledger row is detected by a single verification call that names the first broken entry.
+LedgerGrid is a three-service Spring Boot system that moves money between accounts, records every completed transfer as an event on Kafka, and writes those events into an append-only ledger whose entries are linked by SHA-256 hashes. Editing, deleting, or reordering any ledger row—including its anomaly metadata—is detected by a single verification call that names the first broken entry.
 
-It is built to show, end to end, how to keep a payment flow consistent and observable across service boundaries: idempotent writes, a transactional outbox, compensation with retries, dead-letter handling, schema migrations, metrics, and a scripted failure demo.
+It uses **Supabase PostgreSQL** with private schema-per-service isolation (`accounts`, `transactions`, `ledger`), **Redis** for read caching, **Apache Kafka (KRaft)** for decoupled ledger writes and dead-letter handling, **Resilience4j** for fault tolerance, **Prometheus + Grafana** for observability, **OpenAPI / Swagger UI**, and a **React** console.
 
 ---
 
 ## Highlights
 
-- **Three independent services**, each with its own PostgreSQL database: `accounts-service`, `transactions-service`, `ledger-service`.
-- **Transactional outbox**: a transfer's `COMPLETED` status and its Kafka event are committed in the same database transaction, then published by a scheduled relay. An event can never be lost between the database commit and the broker.
-- **Hash-chained ledger**: each entry stores the hash of the previous one. `GET /ledger/verify` re-derives every hash and reports exactly which entry no longer matches.
-- **Idempotent transfers**: a client-supplied `Idempotency-Key` makes retries safe; the same key returns the original transaction instead of moving money twice.
-- **Compensation with a retry queue**: if a credit fails after the sender was debited, the refund runs immediately, and if that also fails it is queued and retried with exponential backoff.
-- **Dead-letter topic**: malformed or repeatedly failing Kafka records are routed to `transactions.DLT` instead of blocking the consumer.
-- **Concurrency-safe chain appends**: a unique constraint on `chain_index` plus a bounded retry loop guarantees no two entries share a position in the chain.
-- **JWT authentication** shared across all three services, a React console, and Flyway-managed schemas.
-- **Observability**: Prometheus metrics and a pre-provisioned Grafana dashboard.
-- **Rule-based anomaly detection** with an on-demand report and an optional Gemini-written summary.
-- **Automated tests with real infrastructure** (Testcontainers) and a one-command chaos demo.
+- **Three independent services** sharing a Supabase PostgreSQL project via **private schema-per-service** isolation (`accounts`, `transactions`, `ledger`), with RLS enabled on every table: `accounts-service`, `transactions-service`, `ledger-service`.
+- **Two-layer idempotency**: unique `Idempotency-Key` on transfers (concurrent losers return the winner's row without moving money) **plus** operation-level idempotency (`accounts.account_operations`) using deterministic keys (`<txnId>:debit`, `<txnId>:credit`, `<txnId>:refund`) so retries and compensating refunds can never apply twice.
+- **Transactional outbox**: a transfer's `COMPLETED` status and its Kafka event commit in the same database transaction. A scheduled relay claims pending rows with `FOR UPDATE SKIP LOCKED`, publishes them to Kafka, and periodically cleans up acknowledged `SENT` rows.
+- **Hash-chained ledger**: each entry stores `chain_index`, `previous_hash`, and `entry_hash` (`NOT NULL`). The SHA-256 hash covers business fields, category, `previous_hash`, `chain_index`, `isAnomalous`, and `anomalyReason`. `GET /ledger/verify` walks the chain in bounded pages (`500` rows/batch) and identifies the first invalid entry.
+- **Compensation with a retry queue**: failed post-debit credits trigger an immediate idempotent refund (`<txnId>:refund`), queued into `compensation_queue` on failure and retried with exponential backoff via `FOR UPDATE SKIP LOCKED`. Exhausted items are marked `FAILED_PERMANENTLY` and exposed via an `ADMIN`-only endpoint.
+- **Resilience & timeouts**: explicit HTTP connect/read timeouts (`2s`/`3s`), `409 Conflict` retries with jittered backoff for optimistic locks, Resilience4j `CircuitBreaker` + `Retry` on `AccountsClient` (ignoring business 4xx errors), and `10s` timeouts on Gemini API calls.
+- **Dead-letter topic**: malformed keys **and** values (via `ErrorHandlingDeserializer` on both) or repeatedly failing records are routed to `transactions.DLT` instead of blocking the consumer.
+- **Concurrency-safe chain appends**: a unique constraint on `chain_index` plus a bounded retry loop prevents two writers from sharing a chain position.
+- **JWT auth + RBAC**: production end-user auth via **Supabase Auth (`ES256` JWKS)** reading roles strictly from `app_metadata.role`, plus shared-secret `HS256` JWTs for internal `SERVICE` calls across all three services (`ROLE_SERVICE`/`ROLE_ADMIN` on balance writes, `ROLE_ADMIN` on failed compensations). `dev` profile holds demo defaults (`show-sql: true`, fallback JWT secret, public Swagger/Actuator) while `prod` enables JSON logs, locks down Actuator/Swagger, and disables `/auth/login` and `/dev/**`. See [DEPLOYMENT.md](DEPLOYMENT.md) for the cloud deployment guide.
+- **Observability & API docs**: Prometheus metrics (including pre-registered Redis cache metrics and Resilience4j circuit breaker state), a pre-provisioned Grafana dashboard (`uid: Prometheus`), custom Kafka health indicators, and Swagger UI (`/swagger-ui.html`) with JWT Bearer auth on every service.
+- **Rule-based anomaly detection** with bounded history queries, an on-demand report (`GET /ledger/report`), and an optional Gemini-written narrative (fail-open).
 
 ---
 
@@ -35,23 +35,23 @@ flowchart LR
     K[("Kafka<br/>transactions")]
     DLT[("Kafka<br/>transactions.DLT")]
     R[("Redis<br/>read cache")]
-    PG[("PostgreSQL<br/>3 databases")]
+    SB[("Supabase PostgreSQL<br/>schemas: accounts / transactions / ledger")]
     OBS["Prometheus :9090<br/>Grafana :3000"]
     G["Gemini API<br/>(optional)"]
 
     UI -->|REST + JWT| TXN
     UI -->|REST + JWT| ACC
     UI -->|REST + JWT| LED
-    TXN -->|1. debit / credit| ACC
-    TXN -->|2. outbox relay| K
+    TXN -->|1. currency check, debit / credit<br/>Resilience4j + idempotency keys| ACC
+    TXN -->|2. outbox relay<br/>SKIP LOCKED| K
     K -->|3. consume| LED
     K -.->|poison records| DLT
     ACC --- R
     LED --- R
-    ACC --- PG
-    TXN --- PG
-    LED --- PG
-    LED -.->|categorize, report summary| G
+    ACC --- SB
+    TXN --- SB
+    LED --- SB
+    LED -.->|categorize, report summary<br/>10s timeout, fail-open| G
     OBS -.->|scrape /actuator/prometheus| ACC
     OBS -.-> TXN
     OBS -.-> LED
@@ -59,13 +59,14 @@ flowchart LR
 
 ### How a transfer flows
 
-1. The client calls `POST /transactions` on `transactions-service` with an `Idempotency-Key`.
-2. `transactions-service` records the transfer as `PENDING`, then calls `accounts-service` synchronously: debit the sender, credit the receiver. Money movement needs an immediate answer, so this hop is REST.
-3. On success, one database transaction marks the transfer `COMPLETED` **and** inserts an `outbox_event` row.
-4. A scheduled relay publishes pending outbox rows to the `transactions` Kafka topic and marks them sent only after the broker acknowledges.
-5. `ledger-service` consumes the event, categorizes it, runs the anomaly rules, links it to the chain tail, and stores it. Replayed events are recognized and skipped.
+1. The client calls `POST /transactions` on `transactions-service` with an `Idempotency-Key` (blank keys are normalized to `null`).
+2. `transactions-service` checks for an existing row with that key, verifies sender/receiver account currencies match (`400 Bad Request` on mismatch), and inserts a `PENDING` row. If another concurrent request wins the unique-key insert, the loser returns the winner's row immediately without moving money.
+3. `transactions-service` calls `accounts-service` over REST (with a `SERVICE` JWT, Resilience4j circuit breaker + retry, and `409 Conflict` backoff retries): debit sender (`<txnId>:debit`), then credit receiver (`<txnId>:credit`). If the credit fails, it refunds the sender (`<txnId>:refund`) or queues the refund into `compensation_queue`.
+4. On success, a single database transaction marks the transfer `COMPLETED` **and** inserts a `PENDING` `outbox_event` row.
+5. `OutboxPublisher` claims pending rows with `FOR UPDATE SKIP LOCKED`, publishes them to the `transactions` Kafka topic, marks them `SENT` on broker ack, and hourly purges `SENT` rows older than 7 days.
+6. `ledger-service` consumes the event (skipping duplicates by `transactionId`), categorizes it (Gemini or rule fallback), evaluates bounded anomaly rules, includes the anomaly fields in the SHA-256 hash, links to the chain tail, and saves.
 
-The ledger is deliberately off the payment path: if `ledger-service` is down, transfers keep succeeding, events wait in Kafka, and the ledger catches up when it returns (see the chaos demo below).
+The ledger is deliberately off the payment path: if `ledger-service` is down, transfers keep succeeding, events wait in Kafka, and the ledger catches up when it returns.
 
 ---
 
@@ -73,28 +74,57 @@ The ledger is deliberately off the payment path: if `ledger-service` is down, tr
 
 | Concern | Approach | Why |
 |---|---|---|
-| Atomic "state change + event" | Transactional outbox (`outbox_event` table, scheduled relay) | Removes the dual-write gap between the database and Kafka. Delivery is at-least-once; the ledger consumer is idempotent. |
-| Duplicate requests | `Idempotency-Key` header, unique constraint on the key | Retries and double-clicks return the original result; concurrent duplicates are resolved by the database. |
-| Concurrent balance updates | Optimistic locking (`@Version`) on accounts | Prevents lost updates without long-held locks. |
-| Partial failure | Compensating refund, then a `compensation_queue` retried with exponential backoff (5 attempts) | A debit is never silently stranded; exhausted items are marked `FAILED_PERMANENTLY` and logged for follow-up. |
-| Tamper evidence | SHA-256 over each entry's content plus the previous entry's hash | Any edit, deletion or reordering breaks the chain and is pinpointed by `/ledger/verify`. |
-| Two writers, one chain position | Unique `chain_index` + retry loop (up to 5 attempts, jittered backoff) | The database arbitrates; the loser re-reads the tail and retries instead of forking the chain. |
-| Bad messages | `ErrorHandlingDeserializer`, `DefaultErrorHandler` with exponential backoff, `DeadLetterPublishingRecoverer` | Poison records go to `transactions.DLT` with their original bytes and failure headers; the partition keeps moving. |
-| Schema ownership | Flyway `V1__baseline.sql` per service, Hibernate set to `validate` | Schemas are versioned and reviewed as SQL; the app refuses to start if entities and schema diverge. |
-| Read performance | Redis cache on account and ledger reads, evicted on every write | Fast reads with no stale entries after a transfer. |
-| AI features | Gemini for categorization and report narrative, behind rule-based fallbacks | Core flows never depend on an external API; without a key everything still works. |
+| Database isolation | Single Supabase PostgreSQL project, private schemas (`accounts`, `transactions`, `ledger`), RLS enabled, no Data API grants | Keeps service boundaries clean while using managed Postgres instead of a local DB container. |
+| Atomic state + event | Transactional outbox (`outbox_event`, `FOR UPDATE SKIP LOCKED`, hourly `SENT` cleanup) | Eliminates the dual-write gap and stays safe across multiple `transactions-service` replicas. |
+| Duplicate transfers & refunds | `OpenResult(txn, created)` on `transactions` + `accounts.account_operations` unique keys (`<txnId>:debit|credit|refund`) | Prevents concurrent double-charges and double-refunds after timeouts. |
+| Currency integrity | Pre-debit `GET /accounts/{id}` currency check | Rejects cross-currency 1:1 transfers with `400 Bad Request`. |
+| Concurrent balance updates | Optimistic locking (`@Version`) + bounded `409 Conflict` retries with jittered backoff | Prevents lost updates without holding row locks or failing transient races immediately. |
+| Fault tolerance | Explicit HTTP (`2s`/`3s`) & Gemini (`10s`) timeouts + Resilience4j `CircuitBreaker` & `Retry` (ignores business 4xx) | Fails fast when `accounts-service` degrades without tripping on `422 Insufficient Funds`. |
+| Tamper evidence | SHA-256 over entry content, category, `previous_hash`, `chain_index`, `isAnomalous`, `anomalyReason`; `NOT NULL` chain columns | Catches edits (including forged anomaly flags), deletions, and reordering; verified in paged batches (`500`/page). |
+| Bad Kafka messages | `ErrorHandlingDeserializer` on both keys and values, `DefaultErrorHandler` with exponential backoff, `DeadLetterPublishingRecoverer` | Routes poison records to `transactions.DLT` without stalling the partition. |
+| Schema ownership | Flyway `V1`–`V3` migrations per service (`default-schema` + `create-schemas: true` + `baseline-on-migrate: true`), Hibernate `validate` | Versioned SQL schemas; startup fails fast on entity/schema drift. |
+| Read performance | Redis cache (5-min TTL, pre-declared `initialCacheNames`, `enableStatistics()`) + evicted on write | Fast reads and working `cache_gets_total` / `cache_evictions_total` metrics in Prometheus. |
+| Auth & RBAC | Shared-secret HMAC JWT (`dev` fallback only in `application-dev.yml`), `ROLE_SERVICE`/`ROLE_ADMIN` on balance writes, `ROLE_ADMIN` on failed compensations | Least privilege across internal vs. user operations; non-dev refuses to start without `JWT_SECRET`. |
+| AI enrichment | Google Gemini with `10s` timeout behind deterministic rule fallbacks | Core payment and ledger paths never depend on an external LLM. |
 
 ---
 
 ## Quick start
 
-**Prerequisites:** Docker (with Compose) and Node.js 20.19+ (or 22.12+). Java 21 and Maven are only needed to run the tests locally.
+**Prerequisites:** Docker (with Compose), a Supabase PostgreSQL project (with schemas `accounts`, `transactions`, `ledger`), and Node.js 20.19+ (or 22.12+). Java 21 and Maven are only needed to run tests locally.
+
+### 1. Configure `.env`
+
+Create a gitignored `.env` file at the repo root with your Supabase credentials and optional Gemini key:
+
+```env
+DB_HOST=aws-0-ap-south-1.pooler.supabase.com   # or your direct db.<ref>.supabase.co host
+DB_PORT=5432
+DB_NAME=postgres
+DB_USER=postgres.<project-ref>                 # or postgres for direct host
+DB_PASSWORD=<your-supabase-db-password>
+
+ACCOUNTS_DB_URL=jdbc:postgresql://<host>:5432/postgres?currentSchema=accounts&sslmode=require
+TRANSACTIONS_DB_URL=jdbc:postgresql://<host>:5432/postgres?currentSchema=transactions&sslmode=require
+LEDGER_DB_URL=jdbc:postgresql://<host>:5432/postgres?currentSchema=ledger&sslmode=require
+
+JWT_SECRET=<32-plus-char-random-secret>
+SPRING_PROFILES_ACTIVE=dev
+HEALTH_SHOW_DETAILS=always
+
+GEMINI_API_KEY=                                # optional; leave blank for rule-based fallbacks
+LLM_MODEL=gemini-flash-lite-latest             # optional override
+```
+
+> Use Supabase's **Session pooler** (not Transaction pooler) if your network or Docker environment is IPv4-only, since Flyway and JPA prepared statements need session-level connections.
+
+### 2. Start infrastructure, services, and UI
 
 ```bash
-# 1. Start infrastructure and all three services
+# Infrastructure (Kafka, Kafka UI, Redis, Prometheus, Grafana) + the 3 Spring Boot services
 docker compose -f docker-compose.yml -f docker-compose.apps.yml up --build -d
 
-# 2. Start the web console
+# Start the web console
 cd frontend
 npm install
 npm run dev
@@ -107,26 +137,17 @@ Open **http://localhost:5173** and sign in with a demo user:
 | `admin` | `admin123` | ADMIN |
 | `user` | `user123` | USER |
 
-From the console you can create accounts, execute transfers, retry a transfer with the same idempotency key, and run **Verify Ledger Integrity**.
-
-To reset to a clean state: `docker compose -f docker-compose.yml -f docker-compose.apps.yml down -v`.
+From the console you can create/list accounts, execute transfers, retry with the same idempotency key, view anomaly badges, open the **Report** modal (`1h`/`24h`/`7d`, with Gemini narrative when configured), and run **Verify Ledger Integrity**.
 
 ### Useful URLs
 
 | What | URL |
 |---|---|
 | Web console | http://localhost:5173 |
+| Swagger UI (accounts / transactions / ledger) | http://localhost:8081/swagger-ui.html · :8082 · :8083 |
 | Grafana dashboard (`admin` / `admin`) | http://localhost:3000 |
 | Prometheus | http://localhost:9090 |
 | Kafka UI | http://localhost:8080 |
-
-### Configuration
-
-| Variable | Used by | Purpose |
-|---|---|---|
-| `JWT_SECRET` | all services | Shared HMAC signing secret (a local demo default is provided; set your own for anything beyond a local run). |
-| `GEMINI_API_KEY` | ledger-service | Optional. Enables Gemini categorization and report narratives. Unset, the rule-based fallbacks are used. |
-| `LLM_MODEL` | ledger-service | Optional Gemini model override. |
 
 ---
 
@@ -134,80 +155,83 @@ To reset to a clean state: `docker compose -f docker-compose.yml -f docker-compo
 
 All endpoints require `Authorization: Bearer <token>` unless listed under *Open endpoints*. Obtain a token from `POST /auth/login`.
 
-| Service | Endpoint | Description |
-|---|---|---|
-| transactions | `POST /auth/login` | Exchange `{username, password}` for a JWT (1 hour). |
-| transactions | `POST /transactions` | Execute a transfer. Optional `Idempotency-Key` header. |
-| transactions | `GET /transactions/{id}` | Fetch a transaction and its status. |
-| accounts | `POST /accounts`, `GET /accounts/{id}` | Create and read accounts. |
-| accounts | `POST /accounts/{id}/credit`, `/debit` | Balance operations (used by transactions-service). |
-| ledger | `GET /ledger`, `GET /ledger/account/{id}` | Ledger entries, newest first. |
-| ledger | `GET /ledger/report?since=24h` | Aggregated report: totals, flagged entries, category breakdown, optional AI narrative. |
+| Service | Endpoint | Access | Description |
+|---|---|---|---|
+| transactions | `POST /auth/login` | Open | Exchange `{username, password}` for a JWT (1 hour). `@NotBlank` validated. |
+| transactions | `POST /transactions` | Authenticated | Execute a transfer. Optional `Idempotency-Key` header. Rejects currency mismatches (`400`). |
+| transactions | `GET /transactions/{id}` | Authenticated | Fetch a transaction and its status. |
+| transactions | `GET /transactions/compensations/failed` | `ADMIN` | List `FAILED_PERMANENTLY` refund compensations. |
+| accounts | `POST /accounts`, `GET /accounts`, `GET /accounts/{id}` | Authenticated | Create, list, and read accounts. |
+| accounts | `POST /accounts/{id}/credit`, `/debit` | `SERVICE` or `ADMIN` | Idempotent balance operations (`Idempotency-Key` header). |
+| ledger | `GET /ledger?page=0&size=100` | Authenticated | Ledger entries, newest first (max `size=500`; default page cached). |
+| ledger | `GET /ledger/account/{id}?page=0&size=100` | Authenticated | Account ledger entries, newest first (max `size=500`; default page cached). |
+| ledger | `GET /ledger/report?since=24h` | Authenticated | Aggregated report: totals, flagged entries, category breakdown, optional AI narrative. Invalid `since` normalizes to `24h`. |
 
-**Open endpoints** (no token, so they can be used in demos): `/actuator/**` (health and metrics), `GET /ledger/verify`, `/auth/login`, and the `/dev/**` fault-injection helper used by the console's "simulate backend error" control.
+**Open endpoints:** `/actuator/**`, `/swagger-ui.html`, `/swagger-ui/**`, `/v3/api-docs/**`, `GET /ledger/verify`, `POST /auth/login`, and `/dev/**` (active only when the `prod` profile is **not** enabled).
 
 ### Anomaly detection
 
-Every ledger entry is evaluated by explainable rules at write time and flagged with a machine-readable reason:
+Every ledger entry is evaluated by bounded, deterministic rules (`top 50` prior entries + `count` over the last 60s) and hashed with its flags:
 
-- `AMOUNT_OUTLIER`: the amount is well above the sender's own history (mean + 3 standard deviations, with absolute floors for new accounts).
-- `FREQUENCY_SPIKE`: six or more transfers from one sender within 60 seconds.
+- `AMOUNT_OUTLIER`: amount exceeds sender's rolling mean + 3 standard deviations (and > 2× mean), with cold-start floors for new/low-variance accounts.
+- `FREQUENCY_SPIKE`: 5+ prior transfers from the same sender within 60 seconds.
 
-`GET /ledger/report` summarizes flagged entries. When a Gemini key is configured, the aggregate (counts, categories, flagged items) is summarized into a short narrative; otherwise the structured report is returned on its own.
+`GET /ledger/report` summarizes flagged entries and, when `GEMINI_API_KEY` is configured, generates a 1–2 sentence executive narrative via Gemini (failing open if unset or timed out).
 
 ---
 
 ## Failure demo
 
-`scripts/chaos-demo.sh` walks through a live failure and recovery against the running stack and narrates each step:
+`scripts/chaos-demo.sh` walks through a live failure and recovery against the running stack and Supabase:
 
 1. Log in and run a normal transfer.
 2. Stop `ledger-service`.
-3. Run more transfers while it is down; the script prints the growing Kafka consumer lag.
-4. Start `ledger-service` again and watch the backlog drain into the ledger.
-5. Edit one ledger row directly in PostgreSQL, then call `/ledger/verify` and see it identify the exact entry that was altered.
+3. Run more transfers while it is down and print Kafka consumer lag.
+4. Start `ledger-service` again and wait for the backlog to drain.
+5. Edit one row in `ledger.ledger_entries` via `psql` (using `.env` `DB_HOST`/`DB_PASSWORD`) and call `/ledger/verify` to pinpoint the exact altered entry.
 
 ```bash
-./scripts/chaos-demo.sh     # run from the repo root, with the stack up (Git Bash on Windows)
+./scripts/chaos-demo.sh     # run from repo root with stack up and psql installed (Git Bash on Windows)
 ```
-
-The script leaves the edited row in place so you can inspect it; run the `down -v` command above to reset before the next demo.
 
 ---
 
 ## Testing
 
-- **Unit tests** cover transfer orchestration, the outbox publisher, compensation retry logic, anomaly rules, hash chaining, security, and the chain-append retry loop.
-- **Integration tests on real infrastructure (Testcontainers)** run against PostgreSQL, Kafka and Redis containers:
-  - compensation queue: a failed refund is queued, retried with backoff, and resolves (or is marked `FAILED_PERMANENTLY` at the retry cap);
-  - dead-letter topic: a malformed message lands on `transactions.DLT` while the valid message behind it is still recorded;
-  - chain concurrency: simultaneous `record()` calls never produce a duplicate `chain_index`, and the chain still verifies.
-- **End-to-end test** (`integration-tests/`): builds the three services from their Dockerfiles, starts them on a Docker network with Postgres, Kafka and Redis, logs in over HTTP, performs a transfer, and asserts the ledger entry appears, `/ledger/verify` is valid, and balances are correct.
+- **Unit & slice tests** (run without Docker): cover transfer orchestration, concurrent idempotency loser skipping money movement, blank-key normalization, currency mismatch, `409` retries, operation-level idempotency & conflict handling, Resilience4j circuit breaker behavior, RBAC (`403` vs `200`), login validation, outbox publish & `SENT` cleanup, compensation retry, anomaly rules (bounded queries), hash chaining (including anomaly fields), period normalization, and security.
+- **Testcontainers integration tests** (require Docker; use isolated ephemeral Postgres/Kafka/Redis so your live Supabase DB is never modified):
+  - `CompensationQueueIntegrationTest`
+  - `DeadLetterTopicIntegrationTest`
+  - `LedgerChainConcurrencyTest`
+  - `integration-tests/` (`TransferToLedgerIntegrationTest`: builds all 3 services with schema-per-service isolation on an ephemeral Postgres, runs login → transfer → Kafka → ledger → `/ledger/verify` → balance assertions).
 
 ```bash
-# per service (Docker must be running for the Testcontainers-based tests)
+# unit/slice tests (no Docker needed)
 cd accounts-service && ./mvnw test
-cd transactions-service && ./mvnw test
-cd ledger-service && ./mvnw test
+cd transactions-service && ./mvnw test -Dtest='!CompensationQueueIntegrationTest'
+cd ledger-service && ./mvnw test -Dtest='!LedgerChainConcurrencyTest,!DeadLetterTopicIntegrationTest'
 
-# full end-to-end flow (the first run builds the service images)
+# frontend build & lint
+cd frontend && npm run build && npm run lint
+
+# full end-to-end test (requires Docker; builds the 3 service images)
 cd integration-tests && mvn test
 ```
 
-GitHub Actions builds and tests each service on every push to `main` and on pull requests.
+GitHub Actions (`.github/workflows/ci.yml`) builds and tests all three Java services **and** runs `npm ci && npm run build && npm run lint` for `frontend/`. (`integration-tests/` is run manually.)
 
 ---
 
 ## Observability
 
-Each service exposes `/actuator/prometheus`. Prometheus scrapes all three, and Grafana starts with a provisioned **LedgerGrid Overview** dashboard (no manual setup) covering:
+Each service exposes `/actuator/prometheus` and `/actuator/health` (with Postgres, Redis, and custom `KafkaHealthIndicator` checks; details controlled by `HEALTH_SHOW_DETAILS`). Prometheus scrapes all three services, and Grafana provisions the **LedgerGrid Overview** dashboard (bound via explicit `uid: Prometheus`) covering:
 
 - transaction throughput by status (`COMPLETED` / `FAILED`),
 - Kafka consumer lag,
-- Redis cache hit ratio, hits/misses and evictions,
+- Redis cache hit ratio, hits/misses, and evictions (`cache_gets_total`, `cache_evictions_total`),
 - ledger write latency.
 
-Additional counters track outbox/compensation activity (for example `compensation.queued` and `compensation.retries`).
+Additional Micrometer metrics include `compensation.queued`, `compensation.retries`, `ledger.chain.retries`, and Resilience4j circuit breaker metrics (`resilience4j_circuitbreaker_*`).
 
 ---
 
@@ -215,23 +239,23 @@ Additional counters track outbox/compensation activity (for example `compensatio
 
 ```text
 .
-├── accounts-service/        # Accounts, balances, optimistic locking, JWT validation
-├── transactions-service/    # Transfer orchestration, idempotency, outbox, compensation, /auth/login
-├── ledger-service/          # Kafka consumer, hash chain, verification, anomaly rules, reports, DLT
-├── frontend/                # React + TypeScript console
-├── integration-tests/       # End-to-end Testcontainers test
-├── scripts/chaos-demo.sh    # Scripted failure/recovery/tamper demo
+├── accounts-service/        # Accounts, balances, optimistic locking, operation idempotency, RBAC, Swagger
+├── transactions-service/    # Transfer orchestration, idempotency, Resilience4j, outbox, compensation, /auth/login
+├── ledger-service/          # Kafka consumer, hash chain, paged verify, anomaly rules, reports, DLT, Gemini
+├── frontend/                # React + TypeScript console (LedgerGrid)
+├── integration-tests/       # End-to-end Testcontainers test (isolated ephemeral containers)
+├── scripts/chaos-demo.sh    # Scripted failure/recovery/tamper demo (targets Supabase ledger schema)
 ├── prometheus/              # Scrape configuration
-├── grafana/                 # Provisioned datasource and dashboard
-├── init-db.sql              # Creates the three service databases
-├── docker-compose.yml       # Infrastructure: Postgres, Kafka, Redis, Kafka UI, Prometheus, Grafana
-└── docker-compose.apps.yml  # The three Spring Boot services
+├── grafana/                 # Provisioned datasource (uid: Prometheus) and dashboard
+├── .github/workflows/ci.yml # CI for all 3 Java services + frontend
+├── docker-compose.yml       # Infrastructure: Kafka, Kafka UI, Redis, Prometheus, Grafana (no local Postgres)
+└── docker-compose.apps.yml  # The three Spring Boot services wired to Supabase via .env
 ```
 
-Each service keeps its schema in `src/main/resources/db/migration/V1__baseline.sql`.
+Flyway migrations live under each service's `src/main/resources/db/migration/` (`V1` baseline, `accounts` `V2__account_operations.sql`, `ledger` `V2__chain_not_null.sql` & `V3__query_indexes.sql`).
 
 ---
 
 ## Technology
 
-Java 21 · Spring Boot 3.4 · Spring Data JPA · Spring Security (JWT) · Spring Kafka · PostgreSQL 16 · Flyway · Redis 7 · Apache Kafka 3.9 (KRaft) · Micrometer · Prometheus · Grafana · React 19 · TypeScript · Vite · Tailwind CSS 4 · Google Gemini API (optional) · Docker Compose · Testcontainers · GitHub Actions
+Java 21 · Spring Boot 3.4 · Spring Data JPA · Spring Security (JWT + RBAC) · Spring Kafka · Resilience4j 2.2 · Springdoc OpenAPI 2.8 · Supabase PostgreSQL 17 · Flyway · Redis 7 · Apache Kafka 3.9 (KRaft) · Micrometer · Prometheus · Grafana · React 19 · TypeScript · Vite · Tailwind CSS 4 · Google Gemini API (optional) · Docker Compose · Testcontainers · GitHub Actions

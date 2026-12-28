@@ -75,4 +75,13 @@ class LedgerHasherTest {
         b.setAmount(new BigDecimal("250.0"));
         assertThat(LedgerHasher.hash(a)).isEqualTo(LedgerHasher.hash(b));
     }
+
+    @Test
+    void changingAnomalyFlagsOrReasonChangesTheHash() {
+        String original = LedgerHasher.hash(entry());
+        LedgerEntry flagged = entry();
+        flagged.setAnomalous(true);
+        flagged.setAnomalyReason("AMOUNT_OUTLIER");
+        assertThat(LedgerHasher.hash(flagged)).isNotEqualTo(original);
+    }
 }

@@ -1,7 +1,10 @@
 package com.payflow.transactions.web;
 
 import com.payflow.transactions.service.DevFaultService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import java.util.Map;
+import org.springframework.context.annotation.Profile;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -19,8 +22,10 @@ import org.springframework.web.bind.annotation.RestController;
  *       idempotency pre-check finds nothing → transfer executes exactly once.</li>
  * </ol>
  */
+@Profile("!prod")
 @RestController
 @RequestMapping("/dev")
+@Tag(name = "Dev", description = "One-shot fault injection for retry demos")
 public class DevController {
 
     private final DevFaultService devFaultService;
@@ -29,6 +34,7 @@ public class DevController {
         this.devFaultService = devFaultService;
     }
 
+    @Operation(summary = "Arm a one-shot 503 failure on the next POST /transactions")
     @PostMapping("/simulate-error")
     public ResponseEntity<Map<String, String>> simulateError() {
         devFaultService.armError();

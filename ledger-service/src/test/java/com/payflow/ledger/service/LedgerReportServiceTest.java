@@ -101,4 +101,19 @@ class LedgerReportServiceTest {
         assertThat(report.flaggedEntries()).isEmpty();
         assertThat(report.narrative()).isNull();
     }
+
+    @Test
+    void invalidSinceParamNormalizesPeriodTo24h() {
+        when(ledgerRepository.findByRecordedAtGreaterThanEqualOrderByRecordedAtDesc(any(Instant.class)))
+                .thenReturn(List.of());
+        when(reportNarrator.generateNarrative(eq("24h"), eq(0), eq(0), anyList(), anyMap()))
+                .thenReturn(null);
+
+        LedgerReportResponse report = reportService.generateReport("bogus-value");
+
+        assertThat(report.period()).isEqualTo("24h");
+        assertThat(LedgerReportService.normalizeSincePeriod("-5h")).isEqualTo("24h");
+        assertThat(LedgerReportService.normalizeSincePeriod("0m")).isEqualTo("24h");
+        assertThat(LedgerReportService.normalizeSincePeriod("7D")).isEqualTo("7d");
+    }
 }

@@ -36,7 +36,9 @@ public final class LedgerHasher {
                 nullSafe(entry.getDescription()),
                 nullSafe(entry.getMerchant()),
                 nullSafe(entry.getCategory()),
-                String.valueOf(entry.getRecordedAt()));
+                String.valueOf(entry.getRecordedAt()),
+                String.valueOf(entry.isAnomalous()),
+                nullSafe(entry.getAnomalyReason()));
         return sha256Hex(canonical);
     }
 

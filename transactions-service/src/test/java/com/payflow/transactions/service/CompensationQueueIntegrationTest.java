@@ -43,7 +43,11 @@ import org.testcontainers.junit.jupiter.Testcontainers;
         "compensation.max-attempts=4",
         "outbox.poll-interval-ms=3600000",           // keep the outbox poller quiet; no Kafka here
         "spring.kafka.bootstrap-servers=localhost:1", // never contacted
-        "spring.kafka.admin.fail-fast=false"
+        "spring.kafka.admin.fail-fast=false",
+        "jwt.secret=test-secret-must-be-at-least-32-characters-long",
+        // Isolate CompensationRetryJob's retry/backoff assertions from Resilience4j retry/CB tripping.
+        "resilience4j.retry.instances.accounts.maxAttempts=1",
+        "resilience4j.circuitbreaker.instances.accounts.minimumNumberOfCalls=100"
         // schema comes from the real Flyway V1 baseline, validated by Hibernate (ddl-auto: validate)
 })
 class CompensationQueueIntegrationTest {
@@ -81,7 +85,9 @@ class CompensationQueueIntegrationTest {
         }
         fakeAccounts.createContext("/accounts/", ex -> {
             String path = ex.getRequestURI().getPath();
-            if (path.endsWith("/debit")) {
+            if ("GET".equalsIgnoreCase(ex.getRequestMethod())) {
+                respond(ex, 200, account(path.contains(TO.toString()) ? TO : FROM));
+            } else if (path.endsWith("/debit")) {
                 respond(ex, 200, account(FROM));
             } else if (path.contains(TO.toString())) {
                 respond(ex, 500, "{\"error\":\"receiver unavailable\"}");   // the credit that triggers compensation
@@ -126,10 +132,13 @@ class CompensationQueueIntegrationTest {
     TransactionService transactionService;
     @Autowired
     CompensationEntryRepository queue;
+    @Autowired
+    io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry circuitBreakerRegistry;
 
     @BeforeEach
     void reset() {
         queue.deleteAll();
+        circuitBreakerRegistry.circuitBreaker("accounts").reset();
         refundCalls.set(0);
         refundSuccesses.set(0);
     }

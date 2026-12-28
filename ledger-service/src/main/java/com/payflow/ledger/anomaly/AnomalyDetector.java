@@ -46,13 +46,13 @@ public class AnomalyDetector {
             return AnomalyResult.normal();
         }
 
-        List<LedgerEntry> rawHistory = ledgerRepository.findByFromAccountOrderByRecordedAtDesc(account);
+        List<LedgerEntry> rawHistory = ledgerRepository.findTop50ByFromAccountOrderByRecordedAtDesc(account);
         List<LedgerEntry> history = rawHistory == null ? List.of() : rawHistory.stream()
                 .filter(e -> current.getId() == null || !current.getId().equals(e.getId()))
                 .filter(e -> current.getTransactionId() == null || !current.getTransactionId().equals(e.getTransactionId()))
                 .toList();
 
-        boolean frequencySpike = checkFrequencySpike(current, history);
+        boolean frequencySpike = checkFrequencySpike(current, account);
         boolean amountOutlier = checkAmountOutlier(amount, history);
 
         if (amountOutlier && frequencySpike) {
@@ -69,14 +69,11 @@ public class AnomalyDetector {
         return AnomalyResult.normal();
     }
 
-    private boolean checkFrequencySpike(LedgerEntry current, List<LedgerEntry> history) {
+    private boolean checkFrequencySpike(LedgerEntry current, UUID account) {
         Instant currentTimestamp = current.getRecordedAt() != null ? current.getRecordedAt() : Instant.now();
         Instant windowStart = currentTimestamp.minusSeconds(FREQUENCY_WINDOW_SECONDS);
 
-        long recentCount = history.stream()
-                .filter(e -> e.getRecordedAt() != null && !e.getRecordedAt().isBefore(windowStart))
-                .count();
-
+        long recentCount = ledgerRepository.countByFromAccountAndRecordedAtGreaterThanEqual(account, windowStart);
         return recentCount >= FREQUENCY_THRESHOLD;
     }
 

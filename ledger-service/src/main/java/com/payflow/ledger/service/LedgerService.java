@@ -22,6 +22,8 @@ import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.cache.annotation.Caching;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 
 /**
@@ -37,6 +39,7 @@ public class LedgerService {
 
     /** Max attempts to claim a chain index before giving up (Phase 6). */
     static final int MAX_CHAIN_ATTEMPTS = 5;
+    static final int VERIFY_BATCH_SIZE = 500;
 
     private final LedgerRepository ledgerRepository;
     private final MeterRegistry meterRegistry;
@@ -52,12 +55,25 @@ public class LedgerService {
 
     @Cacheable(cacheNames = CacheConfig.LEDGER_ALL)
     public LedgerPage getAll() {
-        return page(ledgerRepository.findAllByOrderByRecordedAtDesc());
+        return getAll(0, 100);
+    }
+
+    public LedgerPage getAll(int page, int size) {
+        int safePage = Math.max(page, 0);
+        int safeSize = Math.min(Math.max(size, 1), 500);
+        return page(ledgerRepository.findAllByOrderByRecordedAtDesc(PageRequest.of(safePage, safeSize)).getContent());
     }
 
     @Cacheable(cacheNames = CacheConfig.LEDGER_BY_ACCOUNT, key = "#accountId")
     public LedgerPage getByAccount(UUID accountId) {
-        return page(ledgerRepository.findByFromAccountOrToAccountOrderByRecordedAtDesc(accountId, accountId));
+        return getByAccount(accountId, 0, 100);
+    }
+
+    public LedgerPage getByAccount(UUID accountId, int page, int size) {
+        int safePage = Math.max(page, 0);
+        int safeSize = Math.min(Math.max(size, 1), 500);
+        return page(ledgerRepository.findByFromAccountOrToAccountOrderByRecordedAtDesc(
+                accountId, accountId, PageRequest.of(safePage, safeSize)).getContent());
     }
 
     public boolean exists(UUID transactionId) {
@@ -163,39 +179,45 @@ public class LedgerService {
      * reordered entry (chainIndex is part of the hash).
      */
     public ChainVerificationResult verifyChain() {
-        List<LedgerEntry> chain = ledgerRepository.findAllByOrderByChainIndexAsc();
         String expectedPrevious = LedgerHasher.GENESIS_HASH;
         long expectedIndex = 0;
         long checked = 0;
 
-        for (LedgerEntry entry : chain) {
-            if (entry.getChainIndex() == null || entry.getEntryHash() == null) {
-                return ChainVerificationResult.broken(checked,
-                        "Entry is not part of the hash chain (missing chainIndex/entryHash).",
-                        entry.getId(), entry.getChainIndex());
+        for (int pageIndex = 0; ; pageIndex++) {
+            Page<LedgerEntry> slice = ledgerRepository.findAllByOrderByChainIndexAsc(
+                    PageRequest.of(pageIndex, VERIFY_BATCH_SIZE));
+            for (LedgerEntry entry : slice.getContent()) {
+                if (entry.getChainIndex() == null || entry.getEntryHash() == null) {
+                    return ChainVerificationResult.broken(checked,
+                            "Entry is not part of the hash chain (missing chainIndex/entryHash).",
+                            entry.getId(), entry.getChainIndex());
+                }
+                if (entry.getChainIndex() != expectedIndex) {
+                    return ChainVerificationResult.broken(checked,
+                            "Chain break: expected chainIndex " + expectedIndex + " but found "
+                                    + entry.getChainIndex() + " — an entry was deleted or reordered.",
+                            entry.getId(), entry.getChainIndex());
+                }
+                if (!expectedPrevious.equals(entry.getPreviousHash())) {
+                    return ChainVerificationResult.broken(checked,
+                            "Chain break at index " + entry.getChainIndex()
+                                    + ": previousHash does not match the preceding entry's hash.",
+                            entry.getId(), entry.getChainIndex());
+                }
+                String recomputed = LedgerHasher.hash(entry);
+                if (!recomputed.equals(entry.getEntryHash())) {
+                    return ChainVerificationResult.broken(checked,
+                            "Tampering detected at index " + entry.getChainIndex()
+                                    + ": stored hash does not match the entry's content.",
+                            entry.getId(), entry.getChainIndex());
+                }
+                expectedPrevious = entry.getEntryHash();
+                expectedIndex++;
+                checked++;
             }
-            if (entry.getChainIndex() != expectedIndex) {
-                return ChainVerificationResult.broken(checked,
-                        "Chain break: expected chainIndex " + expectedIndex + " but found "
-                                + entry.getChainIndex() + " — an entry was deleted or reordered.",
-                        entry.getId(), entry.getChainIndex());
+            if (!slice.hasNext()) {
+                break;
             }
-            if (!expectedPrevious.equals(entry.getPreviousHash())) {
-                return ChainVerificationResult.broken(checked,
-                        "Chain break at index " + entry.getChainIndex()
-                                + ": previousHash does not match the preceding entry's hash.",
-                        entry.getId(), entry.getChainIndex());
-            }
-            String recomputed = LedgerHasher.hash(entry);
-            if (!recomputed.equals(entry.getEntryHash())) {
-                return ChainVerificationResult.broken(checked,
-                        "Tampering detected at index " + entry.getChainIndex()
-                                + ": stored hash does not match the entry's content.",
-                        entry.getId(), entry.getChainIndex());
-            }
-            expectedPrevious = entry.getEntryHash();
-            expectedIndex++;
-            checked++;
         }
         return ChainVerificationResult.valid(checked);
     }

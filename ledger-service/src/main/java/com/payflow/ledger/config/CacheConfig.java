@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.payflow.ledger.web.LedgerPage;
 import java.time.Duration;
+import java.util.Set;
 import org.springframework.boot.autoconfigure.cache.RedisCacheManagerBuilderCustomizer;
 import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.context.annotation.Bean;
@@ -42,6 +43,9 @@ public class CacheConfig {
 
     @Bean
     public RedisCacheManagerBuilderCustomizer redisCacheManagerBuilderCustomizer() {
-        return RedisCacheManagerBuilder::enableStatistics;
+        // Pre-declare cache names so Micrometer binds cache_gets_total / cache_evictions_total at startup.
+        return builder -> builder
+                .initialCacheNames(Set.of(LEDGER_ALL, LEDGER_BY_ACCOUNT))
+                .enableStatistics();
     }
 }

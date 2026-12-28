@@ -167,7 +167,8 @@ class LedgerChainConcurrencyTest {
     }
 
     private void assertChainIsSoundWith(int expectedEntries) {
-        List<LedgerEntry> chain = repository.findAllByOrderByChainIndexAsc();
+        List<LedgerEntry> chain = repository.findAllByOrderByChainIndexAsc(
+                org.springframework.data.domain.PageRequest.of(0, 500)).getContent();
         assertThat(chain).hasSize(expectedEntries);
         List<Long> indexes = chain.stream().map(LedgerEntry::getChainIndex).collect(Collectors.toList());
         assertThat(indexes).doesNotHaveDuplicates();

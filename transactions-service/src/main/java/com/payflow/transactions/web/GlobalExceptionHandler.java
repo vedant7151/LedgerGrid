@@ -4,6 +4,7 @@ import com.payflow.transactions.service.InvalidTransferException;
 import com.payflow.transactions.service.SimulatedBackendException;
 import com.payflow.transactions.service.TransactionNotFoundException;
 import com.payflow.transactions.service.TransferFailedException;
+import com.payflow.transactions.service.UpstreamUnavailableException;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -36,6 +37,11 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(SimulatedBackendException.class)
     public ResponseEntity<Map<String, Object>> handleSimulatedError(SimulatedBackendException ex) {
         // DEV: one-shot simulated 503 — no DB row was written, retry with same key is safe.
+        return build(HttpStatus.SERVICE_UNAVAILABLE, ex.getMessage());
+    }
+
+    @ExceptionHandler(UpstreamUnavailableException.class)
+    public ResponseEntity<Map<String, Object>> handleUpstreamUnavailable(UpstreamUnavailableException ex) {
         return build(HttpStatus.SERVICE_UNAVAILABLE, ex.getMessage());
     }
 

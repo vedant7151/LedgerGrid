@@ -1,35 +1,94 @@
 server:
-  port: 8082
+  port: ${PORT:8082}
+  shutdown: graceful
 spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
   datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:5432/transactions_db}
-    username: ${DB_USER:payflow}
-    password: ${DB_PASSWORD:payflow}
+    # Configured via environment / .env (Supabase PostgreSQL, schema-per-service).
+    url: ${DB_URL}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
   flyway:
     enabled: true
-    # Lets an existing pre-Flyway dev database (schema already created by Hibernate) be adopted as V1
-    # instead of failing on 'relation already exists'. A fresh/empty database simply runs V1.
+    schemas: ${DB_SCHEMA:transactions}
+    default-schema: ${DB_SCHEMA:transactions}
+    create-schemas: true
+    # Adopts pre-Flyway schemas (or pre-created Supabase schemas) as V1 instead of failing on 'relation already exists'.
     baseline-on-migrate: true
   jpa:
+    open-in-view: false
     hibernate:
-      # Schema is owned by Flyway (db/migration); Hibernate only validates it (Phase 9).
+      # Schema is owned by Flyway (db/migration); Hibernate only validates it.
       ddl-auto: validate
-    show-sql: true
+    properties:
+      hibernate:
+        default_schema: ${DB_SCHEMA:transactions}
+    show-sql: false
   kafka:
     bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+    properties:
+      security.protocol: ${KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+      sasl.mechanism: ${KAFKA_SASL_MECHANISM:PLAIN}
+      sasl.jaas.config: ${KAFKA_SASL_JAAS_CONFIG:}
 accounts:
   # localhost when run from the IDE; http://accounts-service:8081 in Docker.
   base-url: ${ACCOUNTS_URL:http://localhost:8081}
+ledger:
+  # Used only when outbox.transport=http (e.g. Render free tier without Kafka).
+  base-url: ${LEDGER_URL:http://localhost:8083}
+outbox:
+  # 'kafka' (default, local Docker / managed Kafka) or 'http' (direct SERVICE-JWT delivery to ledger-service).
+  transport: ${OUTBOX_TRANSPORT:kafka}
 jwt:
-  # Shared HMAC secret — must match the same env var across all three services.
-  # Set JWT_SECRET in production; default is a demo-only value, never commit a real secret.
-  secret: ${JWT_SECRET:ledgergrid-demo-secret-change-me-in-production-must-be-32chars}
+  # Shared HMAC secret for internal SERVICE tokens — required outside the dev profile.
+  secret: ${JWT_SECRET}
+supabase:
+  auth:
+    jwks-url: ${SUPABASE_JWKS_URL:}
+    issuer: ${SUPABASE_ISSUER:}
+cors:
+  allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
+security:
+  actuator-public: ${SECURITY_ACTUATOR_PUBLIC:false}
+  swagger-public: ${SECURITY_SWAGGER_PUBLIC:false}
 
 management:
   endpoints:
     web:
       exposure:
         include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: ${HEALTH_SHOW_DETAILS:when_authorized}
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      accounts:
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        failureRateThreshold: 50
+        waitDurationInOpenState: 15s
+        permittedNumberOfCallsInHalfOpenState: 3
+        ignoreExceptions:
+          - org.springframework.web.client.HttpClientErrorException.BadRequest
+          - org.springframework.web.client.HttpClientErrorException.NotFound
+          - org.springframework.web.client.HttpClientErrorException.Conflict
+          - org.springframework.web.client.HttpClientErrorException.UnprocessableEntity
+  retry:
+    instances:
+      accounts:
+        maxAttempts: 3
+        waitDuration: 200ms
+        enableExponentialBackoff: true
+        exponentialBackoffMultiplier: 2
+        ignoreExceptions:
+          - org.springframework.web.client.HttpClientErrorException.BadRequest
+          - org.springframework.web.client.HttpClientErrorException.NotFound
+          - org.springframework.web.client.HttpClientErrorException.Conflict
+          - org.springframework.web.client.HttpClientErrorException.UnprocessableEntity

@@ -1,0 +1,15 @@
+# Production defaults (active when SPRING_PROFILES_ACTIVE=prod).
+logging:
+  structured:
+    format:
+      console: logstash
+  level:
+    root: INFO
+    com.payflow: INFO
+management:
+  endpoint:
+    health:
+      show-details: when_authorized
+security:
+  actuator-public: false
+  swagger-public: false

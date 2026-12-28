@@ -8,16 +8,20 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.payflow.transactions.config.CorsConfig;
 import com.payflow.transactions.config.SecurityConfig;
 import com.payflow.transactions.domain.Transaction;
 import com.payflow.transactions.domain.TransactionStatus;
+import com.payflow.transactions.repository.CompensationEntryRepository;
 import com.payflow.transactions.service.DevFaultService;
 import com.payflow.transactions.service.TransactionService;
 import com.payflow.transactions.web.AuthController;
+import com.payflow.transactions.web.CompensationAdminController;
 import com.payflow.transactions.web.DevController;
 import com.payflow.transactions.web.TransactionController;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -28,8 +32,10 @@ import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
-@WebMvcTest(controllers = {TransactionController.class, DevController.class, AuthController.class})
-@Import({SecurityConfig.class, JwtAuthFilter.class, JwtUtil.class})
+@WebMvcTest(controllers = {
+        TransactionController.class, DevController.class, AuthController.class, CompensationAdminController.class
+})
+@Import({SecurityConfig.class, CorsConfig.class, JwtAuthFilter.class, JwtUtil.class, SupabaseJwksValidator.class})
 @TestPropertySource(properties = {
         "jwt.secret=ledgergrid-demo-secret-change-me-in-production-must-be-32chars"
 })
@@ -46,6 +52,9 @@ class SecurityTest {
 
     @MockitoBean
     private DevFaultService devFaultService;
+
+    @MockitoBean
+    private CompensationEntryRepository compensationEntryRepository;
 
     @Test
     void unauthenticatedRequestToTransactionsReturns401() throws Exception {
@@ -70,6 +79,14 @@ class SecurityTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"username\":\"admin\",\"password\":\"wrongpassword\"}"))
                 .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void authLoginWithMissingUsernameReturns400InsteadOf500() throws Exception {
+        mockMvc.perform(post("/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"password\":\"admin123\"}"))
+                .andExpect(status().isBadRequest());
     }
 
     @Test
@@ -98,5 +115,21 @@ class SecurityTest {
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(txnId.toString()));
+    }
+
+    @Test
+    void failedCompensationsEndpointRequiresAdminRole() throws Exception {
+        String userToken = jwtUtil.generate("user", "USER");
+        String adminToken = jwtUtil.generate("admin", "ADMIN");
+        when(compensationEntryRepository.findByStatusOrderByLastAttemptedAtAsc(any()))
+                .thenReturn(List.of());
+
+        mockMvc.perform(get("/transactions/compensations/failed")
+                        .header("Authorization", "Bearer " + userToken))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/transactions/compensations/failed")
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk());
     }
 }

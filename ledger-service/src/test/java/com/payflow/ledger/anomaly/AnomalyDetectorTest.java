@@ -1,6 +1,8 @@
 package com.payflow.ledger.anomaly;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
 import com.payflow.ledger.domain.LedgerEntry;
@@ -43,7 +45,8 @@ class AnomalyDetectorTest {
     @Test
     void normalFirstTransferIsNotAnomalous() {
         UUID account = UUID.randomUUID();
-        when(ledgerRepository.findByFromAccountOrderByRecordedAtDesc(account)).thenReturn(List.of());
+        when(ledgerRepository.findTop50ByFromAccountOrderByRecordedAtDesc(account)).thenReturn(List.of());
+        when(ledgerRepository.countByFromAccountAndRecordedAtGreaterThanEqual(eq(account), any(Instant.class))).thenReturn(0L);
 
         LedgerEntry entry = createEntry(account, new BigDecimal("100.00"), Instant.now());
         AnomalyResult result = detector.detect(entry);
@@ -55,7 +58,8 @@ class AnomalyDetectorTest {
     @Test
     void massiveFirstTransferFlagsAmountOutlier() {
         UUID account = UUID.randomUUID();
-        when(ledgerRepository.findByFromAccountOrderByRecordedAtDesc(account)).thenReturn(List.of());
+        when(ledgerRepository.findTop50ByFromAccountOrderByRecordedAtDesc(account)).thenReturn(List.of());
+        when(ledgerRepository.countByFromAccountAndRecordedAtGreaterThanEqual(eq(account), any(Instant.class))).thenReturn(0L);
 
         LedgerEntry entry = createEntry(account, new BigDecimal("60000.00"), Instant.now());
         AnomalyResult result = detector.detect(entry);
@@ -68,7 +72,8 @@ class AnomalyDetectorTest {
     void abnormalTransferAfterNormalTransferFlagsAmountOutlier() {
         UUID account = UUID.randomUUID();
         LedgerEntry prior = createEntry(account, new BigDecimal("100.00"), Instant.now().minusSeconds(120));
-        when(ledgerRepository.findByFromAccountOrderByRecordedAtDesc(account)).thenReturn(List.of(prior));
+        when(ledgerRepository.findTop50ByFromAccountOrderByRecordedAtDesc(account)).thenReturn(List.of(prior));
+        when(ledgerRepository.countByFromAccountAndRecordedAtGreaterThanEqual(eq(account), any(Instant.class))).thenReturn(0L);
 
         // Normal amount is 100, current transfer is 5000 (50x larger, >= 1000)
         LedgerEntry current = createEntry(account, new BigDecimal("5000.00"), Instant.now());
@@ -87,7 +92,8 @@ class AnomalyDetectorTest {
                 createEntry(account, new BigDecimal("110.00"), Instant.now().minusSeconds(180)),
                 createEntry(account, new BigDecimal("95.00"), Instant.now().minusSeconds(120))
         );
-        when(ledgerRepository.findByFromAccountOrderByRecordedAtDesc(account)).thenReturn(history);
+        when(ledgerRepository.findTop50ByFromAccountOrderByRecordedAtDesc(account)).thenReturn(history);
+        when(ledgerRepository.countByFromAccountAndRecordedAtGreaterThanEqual(eq(account), any(Instant.class))).thenReturn(0L);
 
         LedgerEntry current = createEntry(account, new BigDecimal("115.00"), Instant.now());
         AnomalyResult result = detector.detect(current);
@@ -104,7 +110,8 @@ class AnomalyDetectorTest {
                 createEntry(account, new BigDecimal("95.00"), Instant.now().minusSeconds(180)),
                 createEntry(account, new BigDecimal("100.00"), Instant.now().minusSeconds(120))
         );
-        when(ledgerRepository.findByFromAccountOrderByRecordedAtDesc(account)).thenReturn(history);
+        when(ledgerRepository.findTop50ByFromAccountOrderByRecordedAtDesc(account)).thenReturn(history);
+        when(ledgerRepository.countByFromAccountAndRecordedAtGreaterThanEqual(eq(account), any(Instant.class))).thenReturn(0L);
 
         // Mean ~ 100, StdDev ~ 4. 2000 is way above 100 + 3 * 4 = 112
         LedgerEntry current = createEntry(account, new BigDecimal("2000.00"), Instant.now());
@@ -122,7 +129,8 @@ class AnomalyDetectorTest {
         for (int i = 1; i <= 5; i++) {
             history.add(createEntry(account, new BigDecimal("50.00"), now.minusSeconds(i * 5)));
         }
-        when(ledgerRepository.findByFromAccountOrderByRecordedAtDesc(account)).thenReturn(history);
+        when(ledgerRepository.findTop50ByFromAccountOrderByRecordedAtDesc(account)).thenReturn(history);
+        when(ledgerRepository.countByFromAccountAndRecordedAtGreaterThanEqual(eq(account), any(Instant.class))).thenReturn(5L);
 
         LedgerEntry current = createEntry(account, new BigDecimal("50.00"), now);
         AnomalyResult result = detector.detect(current);
@@ -139,7 +147,8 @@ class AnomalyDetectorTest {
         for (int i = 1; i <= 5; i++) {
             history.add(createEntry(account, new BigDecimal("50.00"), now.minusSeconds(i * 5)));
         }
-        when(ledgerRepository.findByFromAccountOrderByRecordedAtDesc(account)).thenReturn(history);
+        when(ledgerRepository.findTop50ByFromAccountOrderByRecordedAtDesc(account)).thenReturn(history);
+        when(ledgerRepository.countByFromAccountAndRecordedAtGreaterThanEqual(eq(account), any(Instant.class))).thenReturn(5L);
 
         LedgerEntry current = createEntry(account, new BigDecimal("10000.00"), now);
         AnomalyResult result = detector.detect(current);

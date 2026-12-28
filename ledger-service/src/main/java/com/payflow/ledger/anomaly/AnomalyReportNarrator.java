@@ -4,6 +4,7 @@ import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponse;
+import com.google.genai.types.HttpOptions;
 import com.google.genai.types.Part;
 import com.google.genai.types.ThinkingConfig;
 import com.payflow.ledger.web.LedgerReportResponse.FlaggedEntryView;
@@ -12,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -37,12 +39,21 @@ public class AnomalyReportNarrator {
     private final Client client;   // null when no API key is configured
     private final String model;
 
+    public AnomalyReportNarrator(String apiKey, String model) {
+        this(apiKey, model, 10000);
+    }
+
+    @Autowired
     public AnomalyReportNarrator(@Value("${llm.api-key}") String apiKey,
-                                 @Value("${llm.model}") String model) {
+                                 @Value("${llm.model}") String model,
+                                 @Value("${llm.timeout-ms:10000}") int timeoutMs) {
         this.model = model;
         this.client = (apiKey == null || apiKey.isBlank())
                 ? null
-                : Client.builder().apiKey(apiKey).build();
+                : Client.builder()
+                        .apiKey(apiKey)
+                        .httpOptions(HttpOptions.builder().timeout(timeoutMs).build())
+                        .build();
     }
 
     public String generateNarrative(String period,

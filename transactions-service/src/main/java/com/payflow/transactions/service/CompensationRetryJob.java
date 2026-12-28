@@ -13,8 +13,10 @@ import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Retries refunds that failed inline (see {@link TransactionService}). Each PENDING row
@@ -22,9 +24,8 @@ import org.springframework.stereotype.Component;
  * (5s, 10s, 20s, 40s, 80s with the defaults). After {@code maxAttempts} failed retries
  * the row becomes FAILED_PERMANENTLY and needs a human (the error log says so).
  *
- * <p>Caveat: the Accounts credit endpoint has no idempotency key. If a refund call
- * times out after Accounts applied it, a retry would refund twice. Fixing that needs
- * an idempotency key on the Accounts API (out of scope for Phase 7). Also assumes a
+ * <p>Uses a deterministic idempotency key ({@code <txnId>:refund}) shared with the inline
+ * refund attempt so a retry after a timeout cannot double-refund the sender. Assumes a
  * single transactions-service instance.
  */
 @Component
@@ -53,10 +54,12 @@ public class CompensationRetryJob {
         this.maxAttempts = maxAttempts;
     }
 
+    @Transactional
     @Scheduled(fixedDelayString = "${compensation.poll-interval-ms:2000}")
     public void retryDue() {
         Instant now = Instant.now();
-        List<CompensationEntry> pending = queue.findByStatusOrderByLastAttemptedAtAsc(CompensationStatus.PENDING);
+        List<CompensationEntry> pending = queue.findByStatusOrderByLastAttemptedAtAsc(
+                CompensationStatus.PENDING, PageRequest.of(0, 50));
         for (CompensationEntry entry : pending) {
             if (isDue(entry, now)) {
                 retry(entry);
@@ -78,7 +81,7 @@ public class CompensationRetryJob {
         entry.setAttemptCount(entry.getAttemptCount() + 1);
         entry.setLastAttemptedAt(Instant.now());
         try {
-            accountsClient.credit(txn.getFromAccount(), txn.getAmount());
+            accountsClient.credit(txn.getFromAccount(), txn.getAmount(), txn.getId() + ":refund");
             entry.setStatus(CompensationStatus.RESOLVED);
             queue.save(entry);
             meterRegistry.counter("compensation.retries", "result", "resolved").increment();

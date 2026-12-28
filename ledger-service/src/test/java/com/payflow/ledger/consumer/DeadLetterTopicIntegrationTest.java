@@ -42,7 +42,8 @@ import org.testcontainers.kafka.KafkaContainer;
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(properties = {
         "ledger.dlt.initial-interval-ms=100",   // fast retries for the test (production default 1s, 2s, 4s)
-        "ledger.dlt.max-retries=2"
+        "ledger.dlt.max-retries=2",
+        "jwt.secret=test-secret-must-be-at-least-32-characters-long"
         // schema comes from the real Flyway V1 baseline, validated by Hibernate (ddl-auto: validate)
 })
 class DeadLetterTopicIntegrationTest {

@@ -87,4 +87,14 @@ class OutboxPublisherTest {
         // Only the first event was attempted: order is preserved, nothing is skipped.
         verify(kafka, times(1)).send(eq("transactions"), any(String.class), any(TransactionEvent.class));
     }
+
+    @Test
+    void cleanupSentEventsDeletesExpiredAcknowledgedRows() {
+        when(repository.deleteByStatusAndSentAtBefore(eq(OutboxStatus.SENT), any(Instant.class)))
+                .thenReturn(3);
+
+        publisher.cleanupSentEvents();
+
+        verify(repository).deleteByStatusAndSentAtBefore(eq(OutboxStatus.SENT), any(Instant.class));
+    }
 }

@@ -16,17 +16,19 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
- * Reads the {@code Authorization: Bearer <token>} header, validates the JWT
- * and populates the Spring Security context. Passes through without auth if no
- * token is present — SecurityConfig's permit rules then decide.
+ * Reads the {@code Authorization: Bearer <token>} header, validates Supabase ES256 JWTs
+ * via {@link SupabaseJwksValidator} (reading roles strictly from {@code app_metadata.role})
+ * or falls back to internal/dev HS256 JWTs via {@link JwtUtil}.
  */
 @Component
 public class JwtAuthFilter extends OncePerRequestFilter {
 
     private final JwtUtil jwtUtil;
+    private final SupabaseJwksValidator supabaseJwksValidator;
 
-    public JwtAuthFilter(JwtUtil jwtUtil) {
+    public JwtAuthFilter(JwtUtil jwtUtil, SupabaseJwksValidator supabaseJwksValidator) {
         this.jwtUtil = jwtUtil;
+        this.supabaseJwksValidator = supabaseJwksValidator;
     }
 
     @Override
@@ -39,15 +41,24 @@ public class JwtAuthFilter extends OncePerRequestFilter {
         if (header != null && header.startsWith("Bearer ")) {
             String token = header.substring(7);
             try {
-                Claims claims = jwtUtil.validate(token);
-                String role = claims.get("role", String.class);
+                Claims claims;
+                String principal;
+                String role;
+                if (supabaseJwksValidator.isEnabled() && supabaseJwksValidator.isEs256Token(token)) {
+                    claims = supabaseJwksValidator.validate(token);
+                    principal = supabaseJwksValidator.extractPrincipal(claims);
+                    role = supabaseJwksValidator.extractRole(claims);
+                } else {
+                    claims = jwtUtil.validate(token);
+                    principal = claims.getSubject();
+                    role = claims.get("role", String.class);
+                }
                 List<SimpleGrantedAuthority> authorities = role != null
                         ? List.of(new SimpleGrantedAuthority("ROLE_" + role.toUpperCase()))
                         : List.of();
 
                 UsernamePasswordAuthenticationToken auth =
-                        new UsernamePasswordAuthenticationToken(
-                                claims.getSubject(), null, authorities);
+                        new UsernamePasswordAuthenticationToken(principal, null, authorities);
                 SecurityContextHolder.getContext().setAuthentication(auth);
             } catch (JwtException e) {
                 SecurityContextHolder.clearContext();

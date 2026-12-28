@@ -75,7 +75,7 @@ for u in "$ACCOUNTS_URL" "$TX_URL" "$LEDGER_URL"; do
 done
 ok "all three services healthy"
 if [ "$(curl -sS "$LEDGER_URL/ledger/verify" | json_get valid)" != "true" ]; then
-  fail "ledger chain is already broken (a previous demo run tampered with it). Reset with: ${DC[*]} down -v && ${DC[*]} up -d --build"
+  fail "ledger chain is already broken (a previous demo run tampered with it). Repair or reset the ledger.ledger_entries table in Supabase before re-running."
 fi
 TOKEN=$(curl -sS -X POST "$TX_URL/auth/login" -H 'Content-Type: application/json' \
   -d "{\"username\":\"$DEMO_USER\",\"password\":\"$DEMO_PASS\"}" | json_get token)
@@ -138,13 +138,18 @@ ok "hash chain is intact after recovery"
 pause
 
 # ---------------------------------------------------------------------------
-step 6 "Tamper demo: edit a ledger row directly in Postgres"
-VICTIM=$("${DC[@]}" exec -T postgres psql -U payflow -d ledger_db -At \
-  -c "select id from ledger_entries where description like '$TAG during-outage-2' limit 1;" | tr -d '\r')
+step 6 "Tamper demo: edit a ledger row directly in Supabase PostgreSQL"
+if [ -f .env ]; then set -a; source .env; set +a; fi
+if [ -z "${DB_HOST:-}" ] || [ -z "${DB_PASSWORD:-}" ]; then
+  fail "DB_HOST and DB_PASSWORD must be set (in .env or env) to run the tamper step against Supabase."
+fi
+PSQL_CMD=(env PGPASSWORD="$DB_PASSWORD" PGSSLMODE=require psql -h "$DB_HOST" -p "${DB_PORT:-5432}" -U "${DB_USER:-postgres}" -d "${DB_NAME:-postgres}")
+VICTIM=$("${PSQL_CMD[@]}" -At \
+  -c "select id from ledger.ledger_entries where description like '$TAG during-outage-2' limit 1;" | tr -d '\r')
 [ -n "$VICTIM" ] || fail "could not find the row to tamper with"
-info "attacker runs:  UPDATE ledger_entries SET amount = 1.00 WHERE id = '$VICTIM';"
-"${DC[@]}" exec -T postgres psql -U payflow -d ledger_db -c \
-  "update ledger_entries set amount = 1.00 where id = '$VICTIM';" | sed 's/^/  psql: /'
+info "attacker runs:  UPDATE ledger.ledger_entries SET amount = 1.00 WHERE id = '$VICTIM';"
+"${PSQL_CMD[@]}" -c \
+  "update ledger.ledger_entries set amount = 1.00 where id = '$VICTIM';" | sed 's/^/  psql: /'
 # Cached reads of /ledger/verify are not used, but be safe: verify reads the DB.
 V=$(curl -sS "$LEDGER_URL/ledger/verify")
 echo
@@ -162,5 +167,4 @@ fi
 # ---------------------------------------------------------------------------
 echo
 echo "${B}${G}Demo complete:${N} crash survived (Kafka buffered 3 events, all drained), tampering caught."
-echo "Note: the edited row was left tampered, so /ledger/verify will keep failing until the DB is reset"
-echo "  (docker compose down -v)."
+echo "Note: the edited row was left tampered, so /ledger/verify will keep failing until ledger.ledger_entries is restored in Supabase."

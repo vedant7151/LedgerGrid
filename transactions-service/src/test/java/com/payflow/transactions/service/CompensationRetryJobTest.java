@@ -23,6 +23,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.domain.Pageable;
 import org.springframework.web.client.RestClientException;
 
 class CompensationRetryJobTest {
@@ -57,19 +58,20 @@ class CompensationRetryJobTest {
         e.setReason("refund failed");
         e.setAttemptCount(attempts);
         e.setLastAttemptedAt(lastAttempt);
-        when(queue.findByStatusOrderByLastAttemptedAtAsc(CompensationStatus.PENDING)).thenReturn(List.of(e));
+        when(queue.findByStatusOrderByLastAttemptedAtAsc(eq(CompensationStatus.PENDING), any(Pageable.class)))
+                .thenReturn(List.of(e));
         return e;
     }
 
     @Test
     void successfulRetryRefundsTheSenderAndResolves() {
         CompensationEntry e = entry(0, Instant.now().minusSeconds(60));
-        when(accounts.credit(txn.getFromAccount(), txn.getAmount()))
+        when(accounts.credit(txn.getFromAccount(), txn.getAmount(), txn.getId() + ":refund"))
                 .thenReturn(new AccountView(txn.getFromAccount(), "A", BigDecimal.TEN, "INR", Instant.now()));
 
         job.retryDue();
 
-        verify(accounts).credit(txn.getFromAccount(), txn.getAmount());
+        verify(accounts).credit(txn.getFromAccount(), txn.getAmount(), txn.getId() + ":refund");
         assertThat(e.getStatus()).isEqualTo(CompensationStatus.RESOLVED);
         assertThat(e.getAttemptCount()).isEqualTo(1);
         verify(queue).save(e);
@@ -78,7 +80,7 @@ class CompensationRetryJobTest {
     @Test
     void failedRetryStaysPendingAndBacksOff() {
         CompensationEntry e = entry(0, Instant.now().minusSeconds(60));
-        when(accounts.credit(any(), any())).thenThrow(new RestClientException("still down"));
+        when(accounts.credit(any(), any(), any())).thenThrow(new RestClientException("still down"));
 
         job.retryDue();
 
@@ -107,13 +109,14 @@ class CompensationRetryJobTest {
     void entryNotYetDueIsLeftAlone() {
         entry(0, Instant.now()); // attempted just now, due in 5s
         job.retryDue();
-        verify(accounts, never()).credit(any(), any());
+        verify(accounts, never()).credit(any(), any(), any());
     }
 
     @Test
     void givesUpAfterTheRetryCapAndMarksFailedPermanently() {
         CompensationEntry e = entry(MAX - 1, Instant.now().minusSeconds(3600));
-        when(accounts.credit(eq(txn.getFromAccount()), any())).thenThrow(new RestClientException("down"));
+        when(accounts.credit(eq(txn.getFromAccount()), any(), eq(txn.getId() + ":refund")))
+                .thenThrow(new RestClientException("down"));
 
         job.retryDue();
 

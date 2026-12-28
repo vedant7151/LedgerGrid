@@ -45,9 +45,12 @@ class AnomalyReportAcceptanceTest {
         });
         when(repo.findTopByOrderByChainIndexDesc()).thenAnswer(inv ->
                 store.stream().max(Comparator.comparing(LedgerEntry::getChainIndex)));
-        when(repo.findByFromAccountOrderByRecordedAtDesc(any())).thenAnswer(inv ->
+        when(repo.findTop50ByFromAccountOrderByRecordedAtDesc(any())).thenAnswer(inv ->
                 store.stream().filter(e -> e.getFromAccount().equals(inv.getArgument(0)))
-                        .sorted(Comparator.comparing(LedgerEntry::getRecordedAt).reversed()).toList());
+                        .sorted(Comparator.comparing(LedgerEntry::getRecordedAt).reversed()).limit(50).toList());
+        when(repo.countByFromAccountAndRecordedAtGreaterThanEqual(any(), any(Instant.class))).thenAnswer(inv ->
+                store.stream().filter(e -> e.getFromAccount().equals(inv.getArgument(0))
+                        && !e.getRecordedAt().isBefore(inv.getArgument(1))).count());
         when(repo.findByRecordedAtGreaterThanEqualOrderByRecordedAtDesc(any(Instant.class))).thenAnswer(inv ->
                 store.stream().sorted(Comparator.comparing(LedgerEntry::getRecordedAt).reversed()).toList());
         ledgerService = new LedgerService(repo, new SimpleMeterRegistry(), new AnomalyDetector(repo));
