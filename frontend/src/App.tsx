@@ -352,7 +352,7 @@ export default function App() {
     }
   }
 
-  // --- Initiate a NEW transfer â€” generates a fresh random UUID as the idempotency key ---
+  // --- Initiate a NEW transfer \u2014 generates a fresh random UUID as the idempotency key ---
   // The key is completely opaque: not derived from amount, accounts, description, or time.
   // If the user intentionally submits the same amounts again, a new UUID is generated
   // and it is treated as a separate, new payment.
@@ -372,7 +372,7 @@ export default function App() {
     const merchant = transferMerchant.trim()
     const desc = transferDesc.trim()
 
-    // Store for retry â€” the UUID must not change between attempts of the same intent
+    // Store for retry \u2014 the UUID must not change between attempts of the same intent
     setPendingIdempotencyKey(newKey)
     setLastTransferPayload({ from: transferFrom, to: transferTo, amount: parsedAmount, merchant, desc })
     succeededTxnIdsRef.current = new Set()
@@ -392,7 +392,7 @@ export default function App() {
   // --- Retry the last transfer reusing the EXACT same idempotency key ---
   // Backend idempotency pre-check: if the first attempt SUCCEEDED, returns the same
   // transaction row without debiting again. If it FAILED (no DB row written), processes
-  // the transfer normally â€” money moves exactly once either way.
+  // the transfer normally \u2014 money moves exactly once either way.
   const handleRetryLastTransfer = async () => {
     if (!pendingIdempotencyKey || !lastTransferPayload) return
     const nextId = simLogs.length + 1
@@ -468,7 +468,7 @@ export default function App() {
       const txnRes = await res.json()
 
       // Detect idempotent replay: backend returned the same transaction ID we already
-      // recorded as succeeded in this session â€” money was NOT moved again.
+      // recorded as succeeded in this session \u2014 money was NOT moved again.
       const isIdempotentReplay = succeededTxnIdsRef.current.has(txnRes.id)
 
       let status: 'SUCCESS' | 'IDEMPOTENT_BLOCK' = 'SUCCESS'
@@ -476,7 +476,7 @@ export default function App() {
 
       if (isIdempotentReplay) {
         status = 'IDEMPOTENT_BLOCK'
-        details = `Idempotent replay â€” UUID key matched existing transaction. Re-served Core ID: ...${txnRes.id.substring(txnRes.id.length - 8)} without moving money again.`
+        details = `Idempotent replay \u2014 UUID key matched existing transaction. Re-served Core ID: ...${txnRes.id.substring(txnRes.id.length - 8)} without moving money again.`
         addToast('info', 'Idempotency Protected', 'Same UUID key returned existing transaction. No double-debit occurred.')
       } else {
         succeededTxnIdsRef.current.add(txnRes.id)
@@ -492,7 +492,7 @@ export default function App() {
       setSimLogs(prev => prev.map(log =>
         log.id === logId ? { ...log, status: 'FAILED', details: err.message || 'API request failed.' } : log
       ))
-      addToast('error', 'Transfer Failed', err.message || 'Core validation failed. Retry with the same key â€” it is safe.')
+      addToast('error', 'Transfer Failed', err.message || 'Core validation failed. Retry with the same key \u2014 it is safe.')
     }
   }
 
@@ -609,12 +609,12 @@ export default function App() {
           {/* Session controls */}
           <div className="flex items-center gap-2 shrink-0">
             {authToken ? (
-              <div className="flex items-center gap-2 bg-[var(--lg-surface-muted)] border border-[var(--lg-border)] pl-2.5 pr-1.5 py-1 rounded-lg max-w-[200px] sm:max-w-[280px]">
+              <div className="flex items-center gap-1.5 sm:gap-2 bg-[var(--lg-surface-muted)] border border-[var(--lg-border)] pl-2 pr-1 sm:pl-2.5 sm:pr-1.5 py-1 rounded-lg max-w-[160px] sm:max-w-[280px]">
                 <User className="h-3.5 w-3.5 text-[var(--lg-ink-secondary)] shrink-0" />
-                <span className="text-[12px] font-medium text-[var(--lg-ink)] truncate">
+                <span className="hidden sm:inline text-[12px] font-medium text-[var(--lg-ink)] truncate">
                   {authUser}
                 </span>
-                <span className="hidden sm:inline text-[11px] font-medium text-[var(--lg-accent)] bg-[var(--lg-accent-soft)] border border-[var(--lg-accent-border)] px-1.5 py-0.5 rounded shrink-0">
+                <span className="text-[11px] font-medium text-[var(--lg-accent)] bg-[var(--lg-accent-soft)] border border-[var(--lg-accent-border)] px-1.5 py-0.5 rounded shrink-0">
                   {authRole === 'ADMIN' ? 'Admin' : 'User'}
                 </span>
                 <button
@@ -851,10 +851,88 @@ export default function App() {
       </div>
 
       {/* Main Responsive Workbench */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8">
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8 space-y-6">
+        {/* Integrity & Audit Control Strip (full-width on desktop, top on mobile) */}
+        <section className="bg-[var(--lg-surface)] border border-[var(--lg-border)] rounded-xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h2 className="text-[16px] font-semibold tracking-tight text-[var(--lg-ink)] flex items-center gap-2">
+                <ShieldCheck className="h-4.5 w-4.5 text-[var(--lg-accent)]" />
+                Cryptographic chain audit
+              </h2>
+              <p className="text-[13px] text-[var(--lg-ink-secondary)] mt-1 max-w-[70ch]">
+                Re-hashes every stored entry&mdash;including anomaly metadata&mdash;to detect edits, deletions, or reordering.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              <button
+                type="button"
+                onClick={handleVerifyLedger}
+                disabled={verifyingLedger}
+                className="py-2 px-3.5 bg-[var(--lg-accent)] hover:bg-[var(--lg-accent-hover)] disabled:opacity-50 text-white text-[13px] font-medium rounded-lg cursor-pointer inline-flex items-center gap-1.5 transition-colors"
+              >
+                {verifyingLedger ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Verifying...</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>Verify integrity</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleLoadReport(reportSince)}
+                disabled={!authToken}
+                className="py-2 px-3.5 bg-white hover:bg-[var(--lg-surface-muted)] disabled:opacity-45 border border-[var(--lg-border)] text-[var(--lg-ink)] text-[13px] font-medium rounded-lg cursor-pointer inline-flex items-center gap-1.5 transition-colors"
+              >
+                <FileText className="h-3.5 w-3.5 text-[var(--lg-ink-secondary)]" />
+                <span>Risk report</span>
+              </button>
+            </div>
+          </div>
+
+          {verification && (
+            <div
+              role="status"
+              className={`p-4 rounded-lg border flex items-start gap-3 ${
+                verification.valid
+                  ? 'bg-[var(--lg-accent-soft)] border-[var(--lg-accent-border)] text-[#0A3D34]'
+                  : 'bg-[var(--lg-danger-soft)] border-[var(--lg-danger-border)] text-[#7A1811]'
+              }`}
+            >
+              {verification.valid ? (
+                <ShieldCheck className="h-5 w-5 text-[var(--lg-accent)] shrink-0 mt-0.5" />
+              ) : (
+                <ShieldAlert className="h-5 w-5 text-[var(--lg-danger)] shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0">
+                <p className="text-[14px] font-semibold">
+                  {verification.valid
+                    ? `Chain intact \u2014 ${verification.entriesChecked} entries verified`
+                    : `Tampering detected at block #${verification.firstInvalidChainIndex ?? 'unknown'}`}
+                </p>
+                <p className="text-[13px] mt-0.5 leading-relaxed opacity-90 break-words">
+                  {verification.message}
+                </p>
+                {!verification.valid && verification.firstInvalidEntryId && (
+                  <p className="font-mono text-[12px] mt-1.5 break-all">
+                    First invalid entry ID: {verification.firstInvalidEntryId}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Rail: Transfer Workbench + Accounts */}
-          <div className="lg:col-span-5 flex flex-col gap-6 order-2 lg:order-1">
+          <div className="lg:col-span-5 flex flex-col gap-6">
             {/* Initiate Transfer & Inline Idempotency Log */}
             <section className="bg-[var(--lg-surface)] border border-[var(--lg-border)] rounded-xl overflow-hidden">
               <div className="px-5 py-4 border-b border-[var(--lg-border)] flex items-center justify-between gap-2">
@@ -1203,86 +1281,8 @@ export default function App() {
             </section>
           </div>
 
-          {/* Right Primary Column: Chain Integrity + Hash-Chained Ledger */}
-          <div className="lg:col-span-7 flex flex-col gap-6 order-1 lg:order-2">
-            {/* Integrity & Audit Control Strip */}
-            <section className="bg-[var(--lg-surface)] border border-[var(--lg-border)] rounded-xl p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <h2 className="text-[16px] font-semibold tracking-tight text-[var(--lg-ink)] flex items-center gap-2">
-                    <ShieldCheck className="h-4.5 w-4.5 text-[var(--lg-accent)]" />
-                    Cryptographic chain audit
-                  </h2>
-                  <p className="text-[13px] text-[var(--lg-ink-secondary)] mt-1 max-w-[58ch]">
-                    Re-hashes every stored entryâ€”including anomaly metadataâ€”to detect edits, deletions, or reordering.
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={handleVerifyLedger}
-                    disabled={verifyingLedger}
-                    className="py-2 px-3.5 bg-[var(--lg-accent)] hover:bg-[var(--lg-accent-hover)] disabled:opacity-50 text-white text-[13px] font-medium rounded-lg cursor-pointer inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    {verifyingLedger ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>Verifying...</span>
-                      </>
-                    ) : (
-                      <>
-                        <ShieldCheck className="h-3.5 w-3.5" />
-                        <span>Verify integrity</span>
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleLoadReport(reportSince)}
-                    disabled={!authToken}
-                    className="py-2 px-3.5 bg-white hover:bg-[var(--lg-surface-muted)] disabled:opacity-45 border border-[var(--lg-border)] text-[var(--lg-ink)] text-[13px] font-medium rounded-lg cursor-pointer inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <FileText className="h-3.5 w-3.5 text-[var(--lg-ink-secondary)]" />
-                    <span>Risk report</span>
-                  </button>
-                </div>
-              </div>
-
-              {verification && (
-                <div
-                  role="status"
-                  className={`p-4 rounded-lg border flex items-start gap-3 ${
-                    verification.valid
-                      ? 'bg-[var(--lg-accent-soft)] border-[var(--lg-accent-border)] text-[#0A3D34]'
-                      : 'bg-[var(--lg-danger-soft)] border-[var(--lg-danger-border)] text-[#7A1811]'
-                  }`}
-                >
-                  {verification.valid ? (
-                    <ShieldCheck className="h-5 w-5 text-[var(--lg-accent)] shrink-0 mt-0.5" />
-                  ) : (
-                    <ShieldAlert className="h-5 w-5 text-[var(--lg-danger)] shrink-0 mt-0.5" />
-                  )}
-                  <div className="min-w-0">
-                    <p className="text-[14px] font-semibold">
-                      {verification.valid
-                        ? `Chain intact â€” ${verification.entriesChecked} entries verified`
-                        : `Tampering detected at block #${verification.firstInvalidChainIndex ?? 'unknown'}`}
-                    </p>
-                    <p className="text-[13px] mt-0.5 leading-relaxed opacity-90 break-words">
-                      {verification.message}
-                    </p>
-                    {!verification.valid && verification.firstInvalidEntryId && (
-                      <p className="font-mono text-[12px] mt-1.5 break-all">
-                        First invalid entry ID: {verification.firstInvalidEntryId}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
-            </section>
-
+          {/* Right Primary Column: Hash-Chained Ledger */}
+          <div className="lg:col-span-7 flex flex-col gap-6">
             {/* Hash-Chained Ledger Feed (primary visual centerpiece) */}
             <section className="bg-[var(--lg-surface)] border border-[var(--lg-border)] rounded-xl overflow-hidden">
               <div className="px-5 py-4 border-b border-[var(--lg-border)] flex items-center justify-between gap-2">
@@ -1377,7 +1377,7 @@ export default function App() {
                               >
                                 prev {entry.previousHash.slice(0, 8)}
                               </button>
-                              <span className="text-[var(--lg-ink-muted)]" aria-hidden="true">â†’</span>
+                              <span className="text-[var(--lg-ink-muted)]" aria-hidden="true">&rarr;</span>
                               <button
                                 type="button"
                                 onClick={() => copyToClipboard(entry.entryHash)}
@@ -1573,7 +1573,7 @@ export default function App() {
       {/* Footer */}
       <footer className="border-t border-[var(--lg-border)] bg-[var(--lg-surface)] py-3.5 px-4 sm:px-6 lg:px-8 mt-8">
         <div className="max-w-[1440px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-[12px] text-[var(--lg-ink-secondary)]">
-          <span>LedgerGrid â€” event-driven hash-chained ledger console</span>
+          <span>LedgerGrid &mdash; event-driven hash-chained ledger console</span>
           <span className="font-mono text-[11px] text-[var(--lg-ink-muted)]">
             Supabase PostgreSQL / Upstash Redis / SHA-256
           </span>
