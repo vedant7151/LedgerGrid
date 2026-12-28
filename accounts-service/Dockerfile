@@ -1,11 +1,10 @@
-# --- build stage: cache Maven dependencies, then build the fat jar ---
-FROM eclipse-temurin:21-jdk AS build
+# --- build stage: use official Maven + Temurin 21 image (avoids flaky mvnw wget) ---
+FROM maven:3.9.9-eclipse-temurin-21 AS build
 WORKDIR /app
-COPY .mvn .mvn
-COPY mvnw pom.xml ./
-RUN chmod +x ./mvnw && ./mvnw -B dependency:go-offline
+COPY pom.xml ./
+RUN mvn -B dependency:go-offline
 COPY src src
-RUN ./mvnw -B package -DskipTests
+RUN mvn -B package -DskipTests
 
 # --- run stage: non-root slim JRE with container-aware JVM flags ---
 FROM eclipse-temurin:21-jre
