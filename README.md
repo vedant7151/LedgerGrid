@@ -4,7 +4,21 @@
 
 LedgerGrid is a three-service Spring Boot system that moves money between accounts, records every completed transfer as an event on Kafka, and writes those events into an append-only ledger whose entries are linked by SHA-256 hashes. Editing, deleting, or reordering any ledger row—including its anomaly metadata—is detected by a single verification call that names the first broken entry.
 
-It uses **Supabase PostgreSQL** with private schema-per-service isolation (`accounts`, `transactions`, `ledger`), **Redis** for read caching, **Apache Kafka (KRaft)** for decoupled ledger writes and dead-letter handling, **Resilience4j** for fault tolerance, **Prometheus + Grafana** for observability, **OpenAPI / Swagger UI**, and a **React** console.
+It uses **Supabase PostgreSQL** with private schema-per-service isolation (`accounts`, `transactions`, `ledger`), **Redis** for read caching, **Apache Kafka (KRaft)** for decoupled ledger writes and dead-letter handling (plus an opt-in `OUTBOX_TRANSPORT=http` mode for broker-less cloud deploys), **Resilience4j** for fault tolerance, **Prometheus + Grafana** for observability, **OpenAPI / Swagger UI**, and a **React** console.
+
+---
+
+## Live Deployment
+
+| Component | URL |
+|---|---|
+| **Frontend Console (Vercel)** | https://ledgergrid-five.vercel.app |
+| **accounts-service (Render)** | https://ledgergrid-accounts.onrender.com |
+| **transactions-service (Render)** | https://ledgergrid-transactions.onrender.com |
+| **ledger-service (Render)** | https://ledgergrid-ledger.onrender.com |
+| **Public Chain Audit** | https://ledgergrid-ledger.onrender.com/ledger/verify |
+
+> **Stack in production:** Vercel (React + Vite) · Render (`singapore`, free tier, `SPRING_PROFILES_ACTIVE=prod`, `OUTBOX_TRANSPORT=http`) · Supabase PostgreSQL & Auth (`ES256` JWKS) · Upstash Redis (TLS) · optional Google Gemini enrichment. Free-tier Render services sleep after ~15 min idle, so the first request after sleep takes ~30–60s to wake.
 
 ---
 
