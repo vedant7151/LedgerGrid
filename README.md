@@ -20,6 +20,24 @@ It uses **Supabase PostgreSQL** with private schema-per-service isolation (`acco
 
 > **Stack in production:** Vercel (React + Vite) · Render (`singapore`, free tier, `SPRING_PROFILES_ACTIVE=prod`, `OUTBOX_TRANSPORT=http`) · Supabase PostgreSQL & Auth (`ES256` JWKS) · Upstash Redis (TLS) · optional Google Gemini enrichment. Free-tier Render services sleep after ~15 min idle, so the first request after sleep takes ~30–60s to wake.
 
+<details>
+<summary><strong>View screenshots</strong></summary>
+
+<br />
+
+#### Desktop console — audit strip, idempotent transfers & hash-chained ledger
+![LedgerGrid Desktop Console](docs/screenshots/desktop-console.png)
+
+#### Anomaly & risk report modal (live Gemini summary)
+![LedgerGrid Anomaly and Risk Report](docs/screenshots/risk-report.png)
+
+#### Mobile layout (390px responsive)
+<p align="center">
+  <img src="docs/screenshots/mobile-console.png" alt="LedgerGrid Mobile Console" width="320" />
+</p>
+
+</details>
+
 ---
 
 ## Highlights
