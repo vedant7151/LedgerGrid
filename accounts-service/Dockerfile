@@ -1,10 +1,10 @@
-# --- build stage: use official Maven + Temurin 21 image (avoids flaky mvnw wget) ---
+# --- build stage: use Google Maven Central mirror to avoid Render shared-IP 429 rate limits ---
 FROM maven:3.9.9-eclipse-temurin-21 AS build
 WORKDIR /app
+RUN printf '<settings><mirrors><mirror><id>google-maven-central</id><mirrorOf>central</mirrorOf><url>https://maven-central.storage-download.googleapis.com/maven2/</url></mirror></mirrors></settings>' > /tmp/settings.xml
 COPY pom.xml ./
-RUN mvn -B dependency:go-offline
 COPY src src
-RUN mvn -B package -DskipTests
+RUN mvn -B -s /tmp/settings.xml -Dmaven.artifact.threads=2 package -DskipTests
 
 # --- run stage: non-root slim JRE with container-aware JVM flags ---
 FROM eclipse-temurin:21-jre
