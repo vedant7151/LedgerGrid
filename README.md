@@ -38,6 +38,39 @@ It uses **Supabase PostgreSQL** with private schema-per-service isolation (`acco
 
 </details>
 
+<details>
+<summary><strong>View AWS architecture screenshots (temporary <code>ap-south-1</code> deployment, terminated after verification)</strong></summary>
+
+<br />
+
+> Deployed briefly to **AWS (`ap-south-1` Mumbai)** using available AWS credits (`$0.00` out-of-pocket) to verify the containerized stack across managed AWS services, then **immediately terminated** so no ongoing charges accrue.
+
+#### 1. Amazon ECS Fargate — Cluster Services (3 active, 1/1 running)
+![AWS ECS Fargate Services](docs/screenshots/aws/01-ecs-services.png)
+
+#### 2. Amazon ECS Fargate — Running Tasks across AZs (`ap-south-1a` / `ap-south-1b`)
+![AWS ECS Running Tasks](docs/screenshots/aws/02-ecs-running-tasks.png)
+
+#### 3. Amazon ECR — Private Container Repositories
+![AWS ECR Repositories](docs/screenshots/aws/03-ecr-repositories.png)
+
+#### 4. Amazon S3 — Static Website Hosting (`frontend/dist`)
+![AWS S3 Static Website Bucket](docs/screenshots/aws/04-s3-static-site.png)
+
+#### 5. Amazon CloudWatch — Centralized Log Groups (`/ecs/ledgergrid-*`)
+![AWS CloudWatch Log Groups](docs/screenshots/aws/05-cloudwatch-logs.png)
+
+#### 6. Amazon VPC — Resource Map (Custom VPC, 2 Public Subnets, Route Table, IGW)
+![AWS VPC Resource Map](docs/screenshots/aws/06-vpc-resource-map.png)
+
+#### 7. Security Group — Inbound Rules (TCP `8081`, `8082`, `8083`)
+![AWS Security Group Rules](docs/screenshots/aws/07-security-group.png)
+
+#### 8. AWS IAM — ECS Task Execution Role (`AmazonECSTaskExecutionRolePolicy`)
+![AWS IAM Execution Role](docs/screenshots/aws/08-iam-exec-role.png)
+
+</details>
+
 ---
 
 ## Highlights
